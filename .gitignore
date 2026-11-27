@@ -1,5 +1,5 @@
 /target
-/dist/*.tar.gz
+/dist/
 
 # Course handout and local tooling stay out of the repo
 *.pdf
