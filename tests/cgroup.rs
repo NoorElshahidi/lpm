@@ -33,7 +33,8 @@ fn cgroup_pids_limit_stops_a_fork_storm() {
     if !enabled() {
         return;
     }
-    let out = lpm(&["run", "--max-procs", "8", "--", "sh", "-c", "for i in $(seq 30); do sleep 2 & done; wait"]);
+    let out =
+        lpm(&["run", "--max-procs", "8", "--", "sh", "-c", "for i in $(seq 30); do sleep 2 & done; wait"]);
     let err = stderr(&out);
     assert!(err.contains("pids.max"), "{err}");
     assert!(err.to_lowercase().contains("fork"), "the shell reports failed forks: {err}");
