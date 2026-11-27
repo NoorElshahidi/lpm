@@ -506,3 +506,25 @@ fn top_without_a_terminal_says_so() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("terminal"), "{}", stderr(&out));
 }
+
+#[test]
+fn absurd_durations_are_rejected_not_panics() {
+    let child = Spawned::sh("exec sleep 31.380");
+    let pid = child.pid().to_string();
+    for args in [
+        vec!["kill", pid.as_str(), "--grace", "inf"],
+        vec!["kill", pid.as_str(), "--grace", "1e20"],
+        vec!["kill", pid.as_str(), "--grace=-1"],
+        vec!["watch", "--log", "/dev/null", "--duration", "inf"],
+        vec!["watch", "--log", "/dev/null", "--interval", "1e20"],
+        vec!["watch", "--log", "/dev/null", "--interval", "0"],
+        vec!["top", "--interval", "NaN"],
+    ] {
+        let out = lpm(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} should be a usage error: {}", stderr(&out));
+        assert!(stderr(&out).contains("seconds"), "{args:?}: {}", stderr(&out));
+    }
+    // Nothing was signalled by the rejected kills.
+    let rows = json_rows(&lpm(&["list", "--name", "31.380", "--json"]));
+    assert_eq!(rows.len(), 1);
+}

@@ -52,8 +52,8 @@ enum Command {
     /// Interactive live view (like top/htop) with safe kill and renice.
     Top {
         /// Seconds between refreshes.
-        #[arg(short, long, default_value_t = 1.0)]
-        interval: f64,
+        #[arg(short, long, default_value = "1", value_parser = parse_interval)]
+        interval: Duration,
     },
     /// Show the parent/child process tree.
     Tree {
@@ -131,8 +131,8 @@ struct KillArgs {
     #[arg(short, long, default_value = "TERM")]
     signal: Signal,
     /// Send TERM, wait this many seconds, then KILL whatever is left.
-    #[arg(short, long, value_name = "SECONDS")]
-    grace: Option<f64>,
+    #[arg(short, long, value_name = "SECONDS", value_parser = parse_seconds)]
+    grace: Option<Duration>,
     /// Also signal every descendant (cascading termination).
     #[arg(long)]
     tree: bool,
@@ -181,17 +181,39 @@ struct WatchArgs {
     #[arg(long, value_name = "FILE")]
     rules_file: Option<std::path::PathBuf>,
     /// Seconds between samples.
-    #[arg(short, long, default_value_t = 1.0)]
-    interval: f64,
+    #[arg(short, long, default_value = "1", value_parser = parse_interval)]
+    interval: Duration,
     /// Stop after this many seconds (default: run until Ctrl-C).
-    #[arg(long, value_name = "SECONDS")]
-    duration: Option<f64>,
+    #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
+    duration: Option<Duration>,
     /// Append a JSON Lines history of samples and actions to this file.
     #[arg(long, value_name = "FILE")]
     log: Option<std::path::PathBuf>,
     /// Report what rules would do without doing it.
     #[arg(long)]
     dry_run: bool,
+}
+
+/// Longest wait any option accepts (about four months). Far beyond any real
+/// use, and small enough that `Instant::now() + d` can't overflow.
+const MAX_SECONDS: f64 = 1e7;
+
+/// A number of seconds, zero or more: `--grace`, `--duration`.
+fn parse_seconds(text: &str) -> Result<Duration, String> {
+    let secs: f64 = text.parse().map_err(|_| format!("{text:?} is not a number of seconds"))?;
+    if !(0.0..=MAX_SECONDS).contains(&secs) {
+        return Err(format!("{text} is out of range; use 0 to {MAX_SECONDS} seconds"));
+    }
+    Ok(Duration::from_secs_f64(secs))
+}
+
+/// A sampling interval: more than zero seconds.
+fn parse_interval(text: &str) -> Result<Duration, String> {
+    let interval = parse_seconds(text)?;
+    if interval.is_zero() {
+        return Err("the interval must be more than 0 seconds".into());
+    }
+    Ok(interval)
 }
 
 /// State letters from `--state`, e.g. `ZD`.
@@ -229,10 +251,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Run(args) => run_limited(args),
         Command::Watch(args) => watch(args),
         Command::Top { interval } => {
-            if !(interval > 0.0 && interval.is_finite()) {
-                anyhow::bail!("--interval must be a positive number of seconds");
-            }
-            lpm::tui::run(Duration::from_secs_f64(interval))?;
+            lpm::tui::run(interval)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -373,7 +392,6 @@ fn kill(args: KillArgs) -> Result<ExitCode> {
         }
     }
     if let Some(grace) = args.grace {
-        let grace = Duration::from_secs_f64(grace.max(0.0));
         for t in pending {
             // TERM already went out above; terminate() resends it (harmless)
             // and escalates to KILL if the process is still there.
@@ -495,9 +513,6 @@ fn watch(args: WatchArgs) -> Result<ExitCode> {
     if rules.is_empty() && args.log.is_none() {
         anyhow::bail!("nothing to do: give --rule, --rules-file or --log");
     }
-    if !(args.interval > 0.0 && args.interval.is_finite()) {
-        anyhow::bail!("--interval must be a positive number of seconds");
-    }
     let mut log_file = match &args.log {
         Some(path) => Some(
             std::fs::OpenOptions::new()
@@ -508,12 +523,9 @@ fn watch(args: WatchArgs) -> Result<ExitCode> {
         ),
         None => None,
     };
-    let options = lpm::watch::Options {
-        interval: Duration::from_secs_f64(args.interval),
-        duration: args.duration.map(|d| Duration::from_secs_f64(d.max(0.0))),
-        dry_run: args.dry_run,
-    };
-    eprintln!("lpm: watching with {} rule(s) every {}s", rules.len(), args.interval);
+    let options =
+        lpm::watch::Options { interval: args.interval, duration: args.duration, dry_run: args.dry_run };
+    eprintln!("lpm: watching with {} rule(s) every {:?}", rules.len(), args.interval);
     let mut stdout = std::io::stdout();
     lpm::watch::run(
         ProcFs::system(),
