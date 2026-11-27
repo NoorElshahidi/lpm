@@ -27,8 +27,8 @@ pub struct Options {
 
 /// How long `kill` waits after SIGTERM before SIGKILL. Short, because the
 /// loop blocks while it waits.
-/// ponytail: blocking escalation; track pending kills across samples if
-/// rules ever need to act on many processes at once.
+/// Limitation: the loop pauses during that wait. Tracking pending kills
+/// across samples would remove the pause.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const TOP_IN_LOG: usize = 5;
 

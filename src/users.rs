@@ -1,7 +1,7 @@
 //! UID to user name, from `/etc/passwd`.
 //!
-//! ponytail: reads /etc/passwd only; users that come from LDAP/NSS show up as
-//! numbers. Switch to getpwuid_r if that matters.
+//! Limitation: only /etc/passwd is read, so users that come from LDAP or
+//! another NSS source show up as numbers. `getpwuid_r` would cover them.
 
 use std::collections::HashMap;
 

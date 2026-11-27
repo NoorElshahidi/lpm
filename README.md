@@ -15,7 +15,7 @@ It was built for CSCE 3401 (Operating Systems), Fall 2026. The design follows th
 | `lpm nice PID N` | Change the nice value. |
 | `lpm run -- CMD` | Run a command under memory, CPU, file and process limits. Uses cgroup v2 when it can and falls back to `setrlimit` when it can't, and says which one it used. |
 | `lpm watch` | Apply rules such as "if ffmpeg stays above 90% CPU for 30 seconds, renice it", and record a JSON Lines history. |
-| `lpm top` | Interactive view with sorting, filtering, a tree mode, and confirmed kill/renice. |
+| `lpm top` | Interactive view with sorting, filtering, a tree mode, kill and stop with confirmation, and renice by one step. |
 
 ## Getting it
 
@@ -107,7 +107,7 @@ A rule fires once per episode. It has to stop matching before it can fire again 
 
 ## Interactive keys (`lpm top`)
 
-`↑ ↓ PgUp PgDn Home End` move, `s` cycles the sort column, `r` reverses it, `/` filters, `t` toggles the tree, `k` sends TERM, `K` sends KILL, `z` stops or continues, `+`/`-` change the nice value, `space` pauses, `q` quits. The selection follows the process, not the row, so a refresh can't move it onto a different process.
+`↑ ↓ PgUp PgDn Home End` move, `s` cycles the sort column, `r` reverses it, `/` filters, `t` toggles the tree, `k` sends TERM, `K` sends KILL, `z` stops or continues, `+`/`-` change the nice value by one, `space` pauses, `q` quits. Signals ask for a `y` first; renice happens at once. Both go through the same safeguards as the command line. The selection follows the process, not the row, so a refresh can't move it onto a different process.
 
 ## Testing
 

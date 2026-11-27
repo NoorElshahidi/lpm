@@ -202,8 +202,8 @@ pub fn parse_status_switches(status: &str) -> Option<(u64, u64)> {
 /// (CPU-bound), judged from how it gives up the CPU. A voluntary switch
 /// means it blocked; an involuntary one means its time slice ran out.
 ///
-/// ponytail: lifetime totals, so a process that changed behaviour shows its
-/// average. Diff two samples if that ever matters.
+/// Limitation: these are lifetime totals, so a process that changed
+/// behaviour shows its average.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Boundness {
     IoBound,
@@ -269,7 +269,9 @@ pub fn parse_cpu_totals(stat: &str) -> io::Result<CpuTotals> {
         let mut cols = line.split_whitespace();
         match cols.next() {
             Some("cpu") => {
-                total_ticks = Some(cols.filter_map(|c| c.parse::<u64>().ok()).sum());
+                // user nice system idle iowait irq softirq steal. The next two
+                // (guest, guest_nice) are already counted in user and nice.
+                total_ticks = Some(cols.take(8).filter_map(|c| c.parse::<u64>().ok()).sum());
             }
             Some(name) if name.starts_with("cpu") => cpus += 1,
             _ => {}
@@ -642,6 +644,10 @@ mod tests {
         assert_eq!(cpu.total_ticks, 1178);
         assert_eq!(cpu.cpus, 2);
         assert!(parse_cpu_totals("intr 1\n").is_err());
+        // guest and guest_nice (columns 9-10) are already inside user and
+        // nice; counting them again would make every CPU% read low.
+        let with_guests = parse_cpu_totals("cpu  100 0 0 100 0 0 0 0 50 7\ncpu0 1\n").unwrap();
+        assert_eq!(with_guests.total_ticks, 200);
     }
 
     #[test]

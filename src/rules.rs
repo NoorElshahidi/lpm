@@ -91,7 +91,11 @@ impl Rule {
                     "cpu" => Condition::Cpu(number(value)?),
                     "mem" => Condition::Mem(number(value)?),
                     "rss" => Condition::RssBytes(parse_size(value)?),
-                    "threads" => Condition::Threads(number(value)? as u32),
+                    "threads" => Condition::Threads(
+                        value
+                            .parse()
+                            .map_err(|_| format!("threads>{value}: {value:?} is not a whole number"))?,
+                    ),
                     other => {
                         return Err(format!("unknown condition {other:?}; use cpu, mem, rss or threads"))
                     }
@@ -319,6 +323,8 @@ mod tests {
             ("cpu>5 action=renice:40", "-20"),
             ("cpu>5 for=soon", "soon"),
             ("rss>lots", "lots"),
+            ("threads>-5", "-5"),
+            ("threads>2.5", "2.5"),
         ] {
             let err = Rule::parse(bad).unwrap_err();
             assert!(err.contains(expect), "{bad:?} -> {err}");

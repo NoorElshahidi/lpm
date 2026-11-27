@@ -5,8 +5,7 @@
 //! recycled after you looked. `Guard` handles the first. `Target` remembers
 //! the process start time and re-checks it before every syscall, which
 //! handles the second for everything except a microsecond-wide window.
-//! ponytail: pidfd_send_signal would close that window; add it if LPM ever
-//! signals at high rates.
+//! Limitation: `pidfd_send_signal` (Linux 5.3+) would close that window.
 
 use std::fmt;
 use std::io;
@@ -31,24 +30,39 @@ pub enum Signal {
 }
 
 impl Signal {
-    const ALL: [(Signal, &'static str, libc::c_int); 9] = [
-        (Signal::Hup, "HUP", libc::SIGHUP),
-        (Signal::Int, "INT", libc::SIGINT),
-        (Signal::Quit, "QUIT", libc::SIGQUIT),
-        (Signal::Kill, "KILL", libc::SIGKILL),
-        (Signal::Usr1, "USR1", libc::SIGUSR1),
-        (Signal::Usr2, "USR2", libc::SIGUSR2),
-        (Signal::Term, "TERM", libc::SIGTERM),
-        (Signal::Cont, "CONT", libc::SIGCONT),
-        (Signal::Stop, "STOP", libc::SIGSTOP),
+    const ALL: [Signal; 9] = [
+        Signal::Hup,
+        Signal::Int,
+        Signal::Quit,
+        Signal::Kill,
+        Signal::Usr1,
+        Signal::Usr2,
+        Signal::Term,
+        Signal::Cont,
+        Signal::Stop,
     ];
 
+    /// Name without the SIG prefix, and number.
+    fn spec(self) -> (&'static str, libc::c_int) {
+        match self {
+            Signal::Hup => ("HUP", libc::SIGHUP),
+            Signal::Int => ("INT", libc::SIGINT),
+            Signal::Quit => ("QUIT", libc::SIGQUIT),
+            Signal::Kill => ("KILL", libc::SIGKILL),
+            Signal::Usr1 => ("USR1", libc::SIGUSR1),
+            Signal::Usr2 => ("USR2", libc::SIGUSR2),
+            Signal::Term => ("TERM", libc::SIGTERM),
+            Signal::Cont => ("CONT", libc::SIGCONT),
+            Signal::Stop => ("STOP", libc::SIGSTOP),
+        }
+    }
+
     pub fn number(self) -> libc::c_int {
-        Self::ALL.iter().find(|(s, ..)| *s == self).map_or(libc::SIGTERM, |(_, _, n)| *n)
+        self.spec().1
     }
 
     pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(s, ..)| *s == self).map_or("TERM", |(_, name, _)| name)
+        self.spec().0
     }
 }
 
@@ -67,9 +81,8 @@ impl FromStr for Signal {
         let name = upper.strip_prefix("SIG").unwrap_or(&upper);
         let number: Option<libc::c_int> = s.parse().ok();
         Self::ALL
-            .iter()
-            .find(|(_, n, num)| *n == name || Some(*num) == number)
-            .map(|(sig, ..)| *sig)
+            .into_iter()
+            .find(|sig| sig.name() == name || Some(sig.number()) == number)
             .ok_or_else(|| format!("unsupported signal {s:?} (HUP INT QUIT KILL USR1 USR2 TERM CONT STOP)"))
     }
 }
