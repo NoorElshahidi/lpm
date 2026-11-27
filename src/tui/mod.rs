@@ -57,21 +57,38 @@ pub fn run(interval: Duration) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         let mut app = App::new();
         app.set_guard(guard.clone());
+        // Redraw only when something changed: a new sample, a key, or a
+        // resize. Drawing on every 100 ms poll tripled the CPU cost.
+        let mut dirty = true;
         loop {
             match rx.try_recv() {
-                Ok(Ok(rows)) => app.update(rows),
-                Ok(Err(e)) => app.set_message(format!("reading /proc failed: {e}")),
+                Ok(Ok(rows)) => {
+                    app.update(rows);
+                    dirty = true;
+                }
+                Ok(Err(e)) => {
+                    app.set_message(format!("reading /proc failed: {e}"));
+                    dirty = true;
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(io::Error::other("sampler stopped")),
             }
-            terminal.draw(|f| render::render(f, &app, cpus))?;
+            if dirty {
+                terminal.draw(|f| render::render(f, &app, cpus))?;
+                dirty = false;
+            }
             if !event::poll(Duration::from_millis(100))? {
                 continue;
             }
-            let Event::Key(key) = event::read()? else { continue };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
+            let key = match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => key,
+                Event::Resize(..) => {
+                    dirty = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            dirty = true;
             match app.handle(key) {
                 Command::None => {}
                 Command::Quit => return Ok(()),

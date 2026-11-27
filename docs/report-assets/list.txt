@@ -1,10 +1,10 @@
 $ lpm list --limit 8
     PID    PPID USER       S PRI  NI  THR   CPU%  MEM%    RSS  COMMAND
-     11       7 root       R 120   0    1   94.7   0.0   1.2M  sh -c while :; do :; done # encoder
+     11       7 root       R 120   0    1  103.3   0.0   1.2M  sh -c while :; do :; done # encoder
       1       0 root       S 120   0    1    0.0   0.0   512K  /sbin/docker-init -- sh /work/scripts/report-scenario.sh
       7       1 root       S 120   0    1    0.0   0.0   1.2M  sh /work/scripts/report-scenario.sh
       8       7 root       S 120   0    1    0.0   0.0   1.0M  sleep 600
       9       7 root       S 120   0    1    0.0   0.0   1.0M  sleep 600
      10       7 root       S 120   0    1    0.0   0.0   1.2M  sh -c trap "" TERM; while :; do sleep 0.2; done
-     13       8 root       S 120   0    1    0.0   0.0   1.0M  sleep 600
-     14       8 root       S 120   0    1    0.0   0.0   896K  sleep 600
+     13       9 root       Z 120   0    1    0.0   0.0     0B  [sh]
+     15       8 root       S 120   0    1    0.0   0.0   1.0M  sleep 600

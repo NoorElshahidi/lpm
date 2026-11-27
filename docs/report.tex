@@ -65,7 +65,7 @@ Mohamed Azouz & 900225230 & Process control: signals, safeguards, renice, \cmd{l
 \end{titlepage}
 
 \begin{abstract}
-\noindent LPM is a process manager for Linux written in Rust. One static executable of about 1.5\,MB offers a scriptable command line (\cmd{list}, \cmd{tree}, \cmd{info}, \cmd{kill}, \cmd{nice}, \cmd{run}, \cmd{watch}) and an interactive terminal view (\cmd{top}). Our Phase~I survey found that existing tools are strong at \emph{viewing} processes and weak at \emph{acting} on them safely. LPM therefore puts its effort into four places: safeguards on every destructive action (protected processes, PID-reuse checks, confirmation, dry runs, TERM-then-KILL escalation, cascading termination); containment of a single command with cgroup v2 or \cmd{setrlimit}; a watchdog that applies time-based rules and records a JSON Lines history; and explanations of process state in textbook terms. Every design decision is tied to a section of Silberschatz, Galvin and Gagne's \emph{Operating System Concepts}~\cite{osc}. The implementation has 157 automated tests, including tests against real zombies, processes that ignore \cmd{SIGTERM}, fork storms and 100{,}000 fuzzed inputs per parser. LPM reads the whole process table 2.7 times faster than \cmd{ps} at 2{,}000 processes, and watching once per second costs 0.96\% of one CPU core.
+\noindent LPM is a process manager for Linux written in Rust. One static executable of about 1.5\,MB offers a scriptable command line (\cmd{list}, \cmd{tree}, \cmd{info}, \cmd{kill}, \cmd{nice}, \cmd{run}, \cmd{watch}) and an interactive terminal view (\cmd{top}). Our Phase~I survey found that existing tools are strong at \emph{viewing} processes and weak at \emph{acting} on them safely. LPM therefore puts its effort into four places: safeguards on every destructive action (protected processes, PID-reuse checks, confirmation, dry runs, TERM-then-KILL escalation, cascading termination); containment of a single command with cgroup v2 or \cmd{setrlimit}; a watchdog that applies time-based rules and records a JSON Lines history; and explanations of process state in textbook terms. Every design decision is tied to a section of Silberschatz, Galvin and Gagne's \emph{Operating System Concepts}~\cite{osc}. The implementation has 158 automated tests, including tests against real zombies, processes that ignore \cmd{SIGTERM}, fork storms and 100{,}000 fuzzed inputs per parser. LPM reads the whole process table 2.7 times faster than \cmd{ps} at 2{,}000 processes, and watching once per second costs 0.96\% of one CPU core.
 \end{abstract}
 
 \tableofcontents
@@ -113,7 +113,7 @@ FR4 & Detailed view grouped like the PCB; zombie advice; I/O- vs CPU-bound & Don
 FR5 & Signals by PID or pattern; TERM$\to$KILL; stop/continue; subtree & Done & \cmd{kill\_with\_grace\_escalates\ldots}, \cmd{kill\_tree\_takes\_the\_whole\_subtree}, \cmd{stop\_and\_continue\ldots} \\
 FR6 & Safeguards: PID 1, self, ancestors, kernel threads; confirmation; dry run; PID reuse & Done & \cmd{guard\_refuses\ldots}, \cmd{send\_refuses\_when\_pid\_was\_reused}, \cmd{kill\_many\_without\_yes\ldots} \\
 FR7 & Change nice value & Done & \cmd{nice\_changes\_the\_priority\ldots}, \cmd{nice\_without\_permission\_explains\_why} \\
-FR8 & Interactive TUI & Done & 13 state, 4 render and 4 action tests; pseudo-terminal smoke test \\
+FR8 & Interactive TUI & Done & 14 state, 4 render and 4 action tests; pseudo-terminal smoke test \\
 FR9 & Run under limits; cgroup v2 when available & Done & 7 unit, 8 CLI and 4 cgroup tests \\
 FR10 & Watchdog rules with duration and graduated actions & Done & 11 rule tests, 7 \cmd{watch\_*} CLI tests \\
 FR11 & JSON Lines history & Done & \cmd{watch\_writes\_a\_json\_lines\_history} \\
@@ -130,9 +130,9 @@ FR12 & JSON output & Done & \cmd{list\_json\ldots}, \cmd{info\_json\_and\_missin
 \textbf{ID} & \textbf{Non-functional requirement} & \textbf{Measured} \\
 \midrule
 NF1 & One static executable, no runtime or daemon & 1.4--1.6\,MB, musl, static (x86\_64 and aarch64) \\
-NF2 & Watching at 1\,s costs under 1\% of one core & 0.96\% $\pm$ 0.03 (Fig.~\ref{fig:overhead}) \\
+NF2 & Watching at 1\,s costs under 1\% of one core & 0.96\% $\pm$ 0.03 (Fig.~\ref{fig:overhead}); \cmd{lpm top} 1.2\% \\
 NF3 & Faster than \cmd{ps} at reading the process table & 2.7$\times$ faster at 2{,}000 processes (Fig.~\ref{fig:latency}) \\
-NF4 & Predictable latency, not just a good mean \osc{5.2} & p95 within 25\% of p50 at every size \\
+NF4 & Predictable latency, not just a good mean \osc{5.2} & p95 within 25\% of p50 from 500 processes up; 30\% at 250 \\
 NF5 & Never crash when processes vanish mid-read & churn tests: 400 processes created and reaped during reads \\
 NF6 & Clear errors to stderr, non-zero exit codes, data to stdout & every CLI error test checks stderr and exit status \\
 NF7 & Never panic on malformed input & 200{,}000 fuzzed and mutated inputs \\
@@ -190,7 +190,7 @@ Figure~\ref{fig:kill} shows how \cmd{lpm kill} turns a request into signals. All
 
 \begin{figure}[htbp]
 \centering
-\begin{tikzpicture}[node distance=0.42cm, every node/.style={font=\small}]
+\begin{tikzpicture}[node distance=0.32cm, every node/.style={font=\small}, scale=0.92, transform shape]
   \node[box] (in) {PIDs and/or filter};
   \node[box, below=of in] (tree) {\cmd{--tree}: add descendants (parents first)};
   \node[box, below=of tree] (guard) {Guard + state check for each process};
@@ -336,7 +336,7 @@ Report p50/p95/max latency & mean only & Interactive systems should minimise res
 
 \subsection{Language and dependencies}
 
-LPM is written in Rust (edition 2021, minimum version 1.82). Rust gives C-level speed with memory safety, a type system that enforces the TUI's no-sharing concurrency design, and easy static linking with musl. It uses five crates: \cmd{clap} (argument parsing), \cmd{anyhow} (error context in the CLI), \cmd{libc} (system call bindings), \cmd{serde}/\cmd{serde\_json} (JSON), and \cmd{ratatui}/\cmd{crossterm} (terminal UI). There is no C code. Every \cmd{unsafe} block is a single system call with a \cmd{// SAFETY:} comment explaining why it is sound.
+LPM is written in Rust (edition 2021, minimum version 1.82). Rust gives C-level speed with memory safety, a type system that enforces the TUI's no-sharing concurrency design, and easy static linking with musl. It uses seven crates: \cmd{clap} (argument parsing), \cmd{anyhow} (error context in the CLI), \cmd{libc} (system call bindings), \cmd{serde}/\cmd{serde\_json} (JSON), and \cmd{ratatui}/\cmd{crossterm} (terminal UI). There is no C code. Every \cmd{unsafe} block is a single system call with a \cmd{// SAFETY:} comment explaining why it is sound.
 
 \subsection{Modules}
 
@@ -345,15 +345,15 @@ LPM is written in Rust (edition 2021, minimum version 1.82). Rust gives C-level 
 \toprule
 \textbf{Module} & \textbf{Lines} & \textbf{Responsibility} \\
 \midrule
-\cmd{procfs.rs} & 745 & Parse \cmd{/proc}; read processes and snapshots \\
-\cmd{control.rs} & 464 & Signals, renice, guard, PID-reuse checks, bulk plans \\
-\cmd{tui/} & 769 & State machine, renderer, threads and event loop \\
-\cmd{limits.rs} & 396 & \cmd{lpm run}: rlimits, cgroup v2, fork/exec \\
-\cmd{rules.rs} & 398 & Rule language and evaluator \\
+\cmd{procfs.rs} & 751 & Parse \cmd{/proc}; read processes and snapshots \\
+\cmd{control.rs} & 540 & Signals, renice, guard, PID-reuse checks, bulk plans \\
+\cmd{tui/} & 870 & State machine, renderer, threads and event loop \\
+\cmd{limits.rs} & 493 & \cmd{lpm run}: rlimits, cgroup v2, fork/exec \\
+\cmd{rules.rs} & 404 & Rule language and evaluator \\
 \cmd{info.rs} & 295 & PCB-style detail view and state advice \\
 \cmd{select.rs}, \cmd{tree.rs} & 509 & Filters, sorting, tree \\
 \cmd{sample.rs}, \cmd{watch.rs}, \cmd{output.rs}, \cmd{users.rs} & 498 & CPU\%, watch loop, formatting, user names \\
-\cmd{main.rs} & 526 & Command-line parsing and command glue \\
+\cmd{main.rs} & 584 & Command-line parsing and command glue \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -369,7 +369,7 @@ Line counts include each module's unit tests, which sit at the bottom of the fil
 \item \textbf{cgroup v2 in practice.} The ``no internal processes'' rule and read-only mounts make cgroups unavailable to ordinary users. LPM tries cgroup v2 first, falls back to rlimits, and tells the user which it used. The child joins its cgroup before \cmd{exec}, and leftover processes are killed with \cmd{cgroup.kill} before the group is removed.
 \item \textbf{A test that stopped other tests.} A watchdog test used the rule \cmd{name=lpm action=stop}. The guard correctly refused to stop that LPM itself, but it really did stop the LPM processes of tests running in parallel, which then hung. The guard protects init, self and ancestors by design; the test was too broad. We narrowed it and gave the test gate a timeout.
 \item \textbf{Control characters in command lines.} While producing this report, a multi-line \cmd{sh -c} script broke the table. A process controls its own argv, which can contain newlines or terminal escape sequences. LPM now shows control characters as \cmd{?}, as \cmd{ps} does, in every human-readable view.
-\item \textbf{Findings from an independent review.} Before submission we had the whole code base reviewed by a reviewer who had not written it. It found seven defects that our own tests had missed, each now fixed with a test written first: absurd durations (\cmd{--grace inf}) panicked, in one case after \cmd{SIGTERM} had already been sent; \cmd{kill --tree -s STOP} froze and then thawed the tree, undoing the STOP; \cmd{kill --ppid} was accepted and ignored; \cmd{--grace} waited for each process in turn instead of using one deadline; children forked while the user was confirming escaped \cmd{--tree}; \cmd{lpm run} misreported a non-executable file and could leave a cgroup behind on an early error; and renice in \cmd{lpm top} skipped the guard. The last one mattered most: as root, \cmd{+} on PID 1 would have succeeded. All TUI actions now go through one function that applies the guard.
+\item \textbf{Findings from an independent review.} Before submission the whole code base was reviewed by an AI code-review agent (Claude) started from a fresh context, with no part in writing the code. It found seven defects that our own tests had missed, each now fixed with a test written first: absurd durations (\cmd{--grace inf}) panicked, in one case after \cmd{SIGTERM} had already been sent; \cmd{kill --tree -s STOP} froze and then thawed the tree, undoing the STOP; \cmd{kill --ppid} was accepted and ignored; \cmd{--grace} waited for each process in turn instead of using one deadline; children forked while the user was confirming escaped \cmd{--tree}; \cmd{lpm run} misreported a non-executable file and could leave a cgroup behind on an early error; and renice in \cmd{lpm top} skipped the guard. The last one mattered most: as root, \cmd{+} on PID 1 would have succeeded. All TUI actions now go through one function that applies the guard.
 \item \textbf{Missing the overhead target.} The first measurement of \cmd{lpm watch} at 1\,s was 1.43\% of a core, above our 1\% goal. \S\ref{sec:opt} describes how we fixed it.
 \end{enumerate}
 
@@ -389,7 +389,7 @@ scripts/check.sh            # rustfmt, clippy -D warnings, all tests
 scripts/build-release.sh    # static binaries: dist/lpm-linux-x86_64, -aarch64
 \end{Verbatim}
 
-The static binaries need nothing installed and run on any Linux kernel from 3.x onward.
+The static binaries need nothing installed and run on Linux 3.2 or newer. The cgroup features need a cgroup v2 system (\cmd{cgroup.kill} needs Linux 5.14).
 
 \subsection{Examples}
 
@@ -421,7 +421,7 @@ Keys: \cmd{↑ ↓ PgUp PgDn Home End} move, \cmd{s} cycles the sort column, \cm
 
 \subsection{Test plan}
 
-We wrote each test before the code it checks and watched it fail first. Table~\ref{tab:tests} summarises the suite.
+For features and bug fixes we wrote the test first and checked that it failed before writing the code; the commit history shows each feature arriving together with its tests. The fuzz and churn tests were added afterwards to probe hardening that already existed. Table~\ref{tab:tests} summarises the suite.
 
 \begin{table}[h]
 \centering
@@ -429,17 +429,19 @@ We wrote each test before the code it checks and watched it fail first. Table~\r
 \toprule
 \textbf{Kind} & \textbf{Tests} & \textbf{What they cover} \\
 \midrule
-Unit & 105 & Parsers on real and tricky \cmd{/proc} text; CPU\% maths (PID reuse, counters going backwards, capping); filters, sorting, tree, rules and evaluator timing with an injected clock; TUI state machine and rendering into an in-memory terminal; guard decisions; durations, sizes \\
+Unit & 106 & Parsers on real and tricky \cmd{/proc} text; CPU\% maths (PID reuse, counters going backwards, capping); filters, sorting, tree, rules and evaluator timing with an injected clock; TUI state machine and rendering into an in-memory terminal; guard decisions; durations, sizes \\
 Functional (end-to-end) & 44 & The real binary against real processes: zombies, stubborn processes, process trees, stop/continue, renice with and without permission, limits, watchdog actions, JSON output, error messages and exit codes \\
 Robustness and stress & 4 & 100{,}000 random inputs to every parser; 100{,}000 mutated \cmd{stat} lines; snapshots while 400 processes are created and reaped; \cmd{lpm list} under churn \\
 cgroup v2 (privileged) & 4 & OOM kill at \cmd{memory.max}; fork storm stopped by \cmd{pids.max}; CPU held by \cmd{cpu.max}; cleanup when a child outlives its parent \\
 \midrule
-\textbf{Total} & \textbf{157} & All pass. The suite was run repeatedly to check for flaky timing. \\
+\textbf{Total} & \textbf{158} & All pass. The suite was run repeatedly to check for flaky timing. \\
 \bottomrule
 \end{tabularx}
-\caption{Test suite. \cmd{scripts/check.sh} runs everything except the privileged cgroup tests (\cmd{scripts/test-cgroups.sh}).}
+\caption{Test suite. \cmd{scripts/check.sh} runs everything; the cgroup tests return immediately unless \cmd{LPM\_CGROUP\_TESTS} is set, which \cmd{scripts/test-cgroups.sh} does in a privileged container.}
 \label{tab:tests}
 \end{table}
+
+\textbf{Coverage.} Measured with \cmd{cargo llvm-cov} over all four suites (\cmd{scripts/coverage.sh}), line coverage is 92.5\% overall: 95--100\% for the parsers, sampling, selection, tree, rules, guard and TUI state; 82--84\% for \cmd{limits.rs} and \cmd{main.rs}, where the uncovered lines are mostly error paths that need a failing kernel call. The lowest is the TUI event loop (\cmd{tui/mod.rs}, 50\%): it needs a real terminal and is exercised by the pseudo-terminal smoke test, which the instrumentation does not see. Unit tests live in the same files as the code, and the tool counts them too, so the figure is somewhat generous.
 
 Every commit had to pass \cmd{rustfmt}, \cmd{clippy} with warnings as errors, and the whole test suite. Clippy caught a real defect along the way: a benchmark path that could leave a child process unreaped as a zombie.
 
@@ -478,7 +480,7 @@ The benchmarks (\cmd{examples/bench.rs}) ran on a 6-core aarch64 Linux VM with 8
 \label{fig:latency}
 \end{figure}
 
-\textbf{Latency.} Reading the process table grows linearly at about 6\,µs per process (Fig.~\ref{fig:latency}). At 2{,}000 processes a snapshot takes 11.8\,ms against 32.4\,ms for \cmd{ps}. The 95th percentile stays within 25\% of the median at every size, which is the predictability the textbook asks of interactive systems \osc{5.2}. \cmd{lpm list} as a whole program, including process start-up and \emph{two} snapshots for current CPU\%, is still faster than \cmd{ps}, which reports only lifetime averages.
+\textbf{Latency.} Reading the process table grows linearly at about 6\,µs per process (Fig.~\ref{fig:latency}). At 2{,}000 processes a snapshot takes 11.8\,ms against 32.4\,ms for \cmd{ps}. From 500 processes up, the 95th percentile stays within 25\% of the median (30\% at 250; below that the times are under a millisecond and the ratio is noise). That is the predictability the textbook asks of interactive systems \osc{5.2}. \cmd{lpm list} as a whole program, including process start-up and \emph{two} snapshots for current CPU\%, is still faster than \cmd{ps}, which reports only lifetime averages.
 
 \begin{figure}[htbp]
 \centering
@@ -495,11 +497,13 @@ The benchmarks (\cmd{examples/bench.rs}) ran on a 6-core aarch64 Linux VM with 8
 \node[anchor=south west, font=\small] at (axis cs:1.2,1.05) {1\% target};
 \end{axis}
 \end{tikzpicture}
-\caption{Cost of \cmd{lpm watch} with 250 extra processes on the system (mean of 3 runs of 15\,s; error bars: standard deviation). Peak memory was 2.8--2.9\,MB at every interval.}
+\caption{Cost of \cmd{lpm watch} with 250 extra processes on the system (mean of 3 runs of 15\,s; error bars: standard deviation, too small to see). Peak memory was 2.8--2.9\,MB at every interval.}
 \label{fig:overhead}
 \end{figure}
 
 \textbf{Overhead.} Watching costs about one sample's worth of reading \cmd{/proc} per interval, so CPU use is inversely proportional to the interval (Fig.~\ref{fig:overhead}). At the default 1\,s it is 0.96\% of one core and 2.8\,MB of memory, which meets NF2.
+
+\textbf{The interactive view.} \cmd{lpm top} at its default 1\,s refresh, measured the same way in a pseudo-terminal (\cmd{scripts/bench-top.sh}, three 30\,s runs, \cmd{docs/bench/top-overhead.csv}), uses 1.2\% of one core and 4.9\,MB. The extra over \cmd{watch} is drawing the screen. The first version redrew on every 100\,ms key poll and used 3.2\%; it now redraws only when a sample arrives, a key is pressed or the terminal is resized.
 
 \subsection{Optimisation: finding where the time went}
 \label{sec:opt}

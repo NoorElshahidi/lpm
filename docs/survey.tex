@@ -122,7 +122,7 @@ When a process exits, the kernel frees its memory and files but keeps its proces
 \begin{description}[style=nextline]
 \item[Observe] List processes, read CPU and memory use, view the tree.
 \item[Signal] A signal tells a process an event happened~\cite[\S4.6.2]{osc}. \cmd{SIGTERM} asks it to exit and can be handled, so the process can clean up. \cmd{SIGKILL} and \cmd{SIGSTOP} cannot be caught or ignored. \cmd{SIGCONT} resumes a stopped process. \cmd{SIGHUP} is often used to mean ``reload configuration''.
-\item[Reprioritise] Linux's Completely Fair Scheduler (CFS) gives each task a share of CPU time weighted by its \emph{nice} value, from $-20$ (most favoured) to $+19$. Normal tasks map to global priorities 100--139 and real-time tasks to 0--99~\cite[\S5.7.1]{osc}. Only root may lower a nice value.
+\item[Reprioritise] Linux's Completely Fair Scheduler (CFS) gives each task a share of CPU time weighted by its \emph{nice} value, from $-20$ (most favoured) to $+19$. Normal tasks map to global priorities 100--139 and real-time tasks to 0--99~\cite[\S5.7.1]{osc}. Lowering a nice value needs root (more precisely the \cmd{CAP\_SYS\_NICE} capability) or a raised \cmd{RLIMIT\_NICE}.
 \item[Contain] \cmd{setrlimit()} caps one process: address space, CPU seconds, open files, number of child processes. Control groups (cgroup v2) cap a group of processes with files such as \cmd{memory.max} and \cmd{cpu.max}~\cite{cgroupv2}.
 \item[Trace] \cmd{ptrace()} lets \cmd{strace} and \cmd{gdb} watch system calls; eBPF-based tools such as BCC do the same system-wide with less overhead~\cite[\S2.10.4]{osc}.
 \end{description}
@@ -170,15 +170,15 @@ For each tool we give its purpose, typical workflows, strengths and limitations.
 
 \paragraph{top.} \emph{Purpose:} a live view sorted by CPU. \emph{Workflows:} ``why is the machine slow'': watch, press \cmd{k} to kill, \cmd{r} to renice, \cmd{M} to sort by memory, \cmd{V} for a forest view; \cmd{top -b -n 1} in logs. \emph{Strengths:} installed by default almost everywhere~\cite{lhint,idroot}. \emph{Limitations:} single-letter commands must be memorised; you type the PID by hand to act on it, which Dunebook lists as its main drawback~\cite{dune}.
 
-\paragraph{pstree.} \emph{Purpose:} draw the parent--child tree. \emph{Strengths:} shows who started what, including threads with \cmd{-p}. \emph{Limitations:} read-only; you see the culprit but must switch tools to act.
+\paragraph{pstree.} \emph{Purpose:} draw the parent--child tree. \emph{Workflows:} \cmd{pstree -p} to see which service or shell started a runaway process; \cmd{pstree -s PID} to show one process's ancestry before killing its parent. \emph{Strengths:} shows who started what, including threads with \cmd{-p}. \emph{Limitations:} read-only; you see the culprit but must switch tools to act.
 
 \paragraph{pgrep and pkill.} \emph{Purpose:} find or signal processes by name, user, terminal or parent. \emph{Workflows:} \cmd{pgrep -u alice python}; \cmd{pkill -HUP nginx} in log-rotation scripts. \emph{Strengths:} avoids the \cmd{ps | grep} trap; no PID copying. \emph{Limitations:} patterns over-match: \cmd{pkill -f java} also kills the IDE. There is no preview and no confirmation.
 
 \paragraph{kill and killall.} \emph{Purpose:} send a signal to a PID, or to every process with a name. \emph{Workflows:} \cmd{kill PID}, wait, then \cmd{kill -9 PID}~\cite{tp}. \emph{Strengths:} universal. \emph{Limitations:} the TERM-then-KILL escalation is manual; \cmd{killall} on Solaris kills \emph{every} process, a known trap.
 
-\paragraph{nice and renice.} \emph{Purpose:} start a command at a priority, or change a running one. \emph{Strengths:} simple and standard. \emph{Limitations:} the sign confuses people (higher nice means lower priority); only root can raise priority~\cite{muo}; no effect on I/O priority, which needs \cmd{ionice}.
+\paragraph{nice and renice.} \emph{Purpose:} start a command at a priority, or change a running one. \emph{Workflows:} \cmd{nice -n 19 make -j8} so a build doesn't slow the desktop; \cmd{renice +10 -p PID} on a backup job that is hogging the CPU. \emph{Strengths:} simple and standard. \emph{Limitations:} the sign confuses people (higher nice means lower priority); only root can raise priority~\cite{muo}; no effect on I/O priority, which needs \cmd{ionice}.
 
-\paragraph{jobs, fg, bg.} \emph{Purpose:} shell job control for the current terminal. \emph{Limitations:} only for children of that shell; a background job that reads the terminal is stopped~\cite{muo}.
+\paragraph{jobs, fg, bg.} \emph{Purpose:} shell job control for the current terminal. \emph{Workflows:} Ctrl-Z to stop a long command, \cmd{bg} to let it continue in the background, \cmd{fg} to bring it back. \emph{Strengths:} built into every shell; no PIDs needed. \emph{Limitations:} only for children of that shell; a background job that reads the terminal is stopped~\cite{muo}.
 
 \paragraph{strace.} \emph{Purpose:} trace the system calls and signals of a process. \emph{Workflows:} \cmd{strace -p PID} to see what a hung process is blocked on. \emph{Strengths:} often the fastest route to a root cause. \emph{Limitations:} slows the target a lot; needs ptrace permission; large output.
 
@@ -190,15 +190,15 @@ For each tool we give its purpose, typical workflows, strengths and limitations.
 
 \paragraph{htop.} \emph{Purpose:} an interactive, coloured \cmd{top}. \emph{Workflows:} scroll, search with \cmd{/}, filter with \cmd{\textbackslash}, tree with \cmd{F5}, kill with \cmd{F9} and a signal menu. \emph{Strengths:} mouse support, per-core meters, multi-select, works over SSH~\cite{upit}. \emph{Limitations:} not installed by default~\cite{idroot,lau}; nothing persists after you quit; no rules or limits.
 
-\paragraph{btop.} \emph{Purpose:} a dashboard with graphs for CPU, memory, disk and network~\cite{foss}. \emph{Strengths:} the best-looking terminal tool, mouse support. \emph{Limitations:} heavy for slow links; oriented to viewing.
+\paragraph{btop.} \emph{Purpose:} a dashboard with graphs for CPU, memory, disk and network~\cite{foss}. \emph{Workflows:} left open on a second screen to watch load; sort and kill from its process box. \emph{Strengths:} the best-looking terminal tool, mouse support. \emph{Limitations:} heavy for slow links; oriented to viewing.
 
-\paragraph{atop.} \emph{Purpose:} a full-screen monitor that can also \emph{record} samples to disk and replay them later. \emph{Strengths:} the standard answer to ``what happened at 3\,a.m.''. \emph{Limitations:} the replay interface is hard to learn; it runs as a daemon.
+\paragraph{atop.} \emph{Purpose:} a full-screen monitor that can also \emph{record} samples to disk and replay them later. \emph{Workflows:} run as a daemon writing a daily log; after an incident, \cmd{atop -r} the log and step back to the minute it happened. \emph{Strengths:} the standard answer to ``what happened at 3\,a.m.''. \emph{Limitations:} the replay interface is hard to learn; it runs as a daemon.
 
-\paragraph{glances.} \emph{Purpose:} a Python monitor with a terminal UI, a web UI and an API~\cite{foss,upit}. \emph{Strengths:} colour-coded threshold alerts, remote monitoring, export to CSV and time-series databases~\cite{dune}. \emph{Limitations:} ``can show an overwhelming amount of information''~\cite{lhint}; installation is harder~\cite{dune}; needs a Python runtime.
+\paragraph{glances.} \emph{Purpose:} a Python monitor with a terminal UI, a web UI and an API~\cite{foss,upit}. \emph{Workflows:} \cmd{glances -w} on a server and watching it from a browser; exporting metrics to a time-series database for dashboards. \emph{Strengths:} colour-coded threshold alerts, remote monitoring, export to CSV and time-series databases~\cite{dune}. \emph{Limitations:} ``can show an overwhelming amount of information''~\cite{lhint}; installation is harder~\cite{dune}; needs a Python runtime.
 
 \subsection{Graphical tools}
 
-\paragraph{GNOME System Monitor, Plasma System Monitor (KSysGuard), XFCE4 Task Manager, MATE System Monitor, LXTask.} \emph{Purpose:} point-and-click process lists with graphs and a right-click menu for stop, continue, kill and change priority~\cite{ionos}. \emph{Strengths:} the most approachable for new users~\cite{muo,lau}; LXTask runs on old hardware. \emph{Limitations:} need a desktop session, so they are useless over SSH, which is where most server administration happens; cannot be scripted.
+\paragraph{GNOME System Monitor, Plasma System Monitor (KSysGuard), XFCE4 Task Manager, MATE System Monitor, LXTask.} \emph{Purpose:} point-and-click process lists with graphs and a right-click menu for stop, continue, kill and change priority~\cite{ionos}. \emph{Workflows:} a desktop user notices the fan, opens the monitor, sorts by CPU and ends the frozen application. \emph{Strengths:} the most approachable for new users~\cite{muo,lau}; LXTask runs on old hardware. \emph{Limitations:} need a desktop session, so they are useless over SSH, which is where most server administration happens; cannot be scripted.
 
 \paragraph{Mission Center, Stacer, Conky.} Mission Center is a newer Rust/GTK4 viewer~\cite{foss}. Stacer bundles a process list with a system cleaner and package manager. Conky draws system statistics on the desktop. None of them adds new process-management capability; they compete on presentation.
 

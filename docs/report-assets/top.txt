@@ -1,14 +1,14 @@
-LPM  9 processes  2 running  6 sleeping  0 stopped  1 zombie  CPU 16.3% of 6  MEM 0.1%
+LPM  9 processes  2 running  6 sleeping  0 stopped  1 zombie  CPU 16.8% of 6  MEM 0.1%
 sort cpu
 PID     USER      S PRI NI  CPU%   MEM%  RSS    COMMAND
-11      root      R 135 15  98.0   0.0   1.2M   sh -c while :; do :; done # encoder
+11      root      R 135 15  100.7  0.0   1.2M   sh -c while :; do :; done # encoder
 1       root      S 120 0   0.0    0.0   512K   /sbin/docker-init -- sh /work/scripts/report-scenari
 7       root      S 120 0   0.0    0.0   1.2M   sh /work/scripts/report-scenario.sh
 8       root      S 120 0   0.0    0.0   1.0M   sleep 600
 9       root      S 120 0   0.0    0.0   1.0M   sleep 600
-13      root      S 120 0   0.0    0.0   1.0M   sleep 600
-14      root      S 120 0   0.0    0.0   896K   sleep 600
-16      root      Z 120 0   0.0    0.0   0B     [sh]
+13      root      Z 120 0   0.0    0.0   0B     [sh]
+15      root      S 120 0   0.0    0.0   1.0M   sleep 600
+16      root      S 120 0   0.0    0.0   896K   sleep 600
 64      root      R 120 0   0.0    0.0   1.6M   /target/release/examples/screenshot 100 14
 
 q quit  ↑↓ move  s sort  r reverse  / filter  t tree  k TERM  K KILL  z stop/cont  +/- nice  space p

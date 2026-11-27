@@ -5,3 +5,5 @@ RUN rustup component add rustfmt clippy \
  && rustup target add "$(uname -m)-unknown-linux-musl" \
  && apt-get update && apt-get install -y --no-install-recommends musl-tools procps strace \
  && rm -rf /var/lib/apt/lists/*
+# Line coverage for the report (scripts/coverage.sh).
+RUN rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked

@@ -124,7 +124,8 @@ There are unit tests for every module, end-to-end tests that run the real binary
 Measured on a 6-core aarch64 Linux VM (details in `docs/bench/environment.txt`):
 
 - Reading the full process table takes 1.3 ms with 250 processes and 11.8 ms with 2,000. `ps` takes 4.2 ms and 32.4 ms for the same work.
-- `lpm watch` sampling once a second uses 0.96% of one core and 2.8 MB of memory.
+- `lpm watch` sampling once a second uses 0.96% of one core and 2.8 MB of memory; `lpm top` at its default refresh uses 1.2% and 4.9 MB.
+- Line coverage across all test suites is 92.5% (`scripts/coverage.sh`).
 
 ## Layout
 
