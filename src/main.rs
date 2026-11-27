@@ -29,6 +29,13 @@ struct Cli {
 enum Command {
     /// List processes (like ps, with live CPU%).
     List(ListArgs),
+    /// Show one process in detail, grouped like its process control block.
+    Info {
+        pid: i32,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the parent/child process tree.
     Tree {
         /// Only the subtree under this PID.
@@ -124,6 +131,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::List(args) => list(args),
         Command::Tree { pid } => tree(pid),
+        Command::Info { pid, json } => info(pid, json),
     }
 }
 
@@ -162,6 +170,18 @@ fn tree(root: Option<i32>) -> Result<ExitCode> {
     });
     for line in lines {
         println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn info(pid: i32, json: bool) -> Result<ExitCode> {
+    let details = lpm::info::gather(&ProcFs::system(), pid)
+        .context("reading /proc")?
+        .with_context(|| format!("no process with PID {pid}"))?;
+    if json {
+        println!("{}", output::json(&details));
+    } else {
+        print!("{}", lpm::info::render(&details));
     }
     Ok(ExitCode::SUCCESS)
 }

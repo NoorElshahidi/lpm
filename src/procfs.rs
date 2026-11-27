@@ -64,10 +64,10 @@ impl State {
         match self {
             State::Running => "running",
             State::Sleeping => "sleeping",
-            State::DiskSleep => "uninterruptible wait (usually I/O)",
+            State::DiskSleep => "uninterruptible wait, usually I/O",
             State::Stopped => "stopped",
             State::Traced => "stopped by debugger",
-            State::Zombie => "zombie (exited, parent has not reaped it)",
+            State::Zombie => "zombie, exited but not yet reaped",
             State::Dead => "dead",
             State::Idle => "idle kernel thread",
             State::Other(_) => "unknown",
