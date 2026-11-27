@@ -49,6 +49,12 @@ enum Command {
     Run(RunArgs),
     /// Watch processes and apply rules (alert, renice, stop, kill); log history.
     Watch(WatchArgs),
+    /// Interactive live view (like top/htop) with safe kill and renice.
+    Top {
+        /// Seconds between refreshes.
+        #[arg(short, long, default_value_t = 1.0)]
+        interval: f64,
+    },
     /// Show the parent/child process tree.
     Tree {
         /// Only the subtree under this PID.
@@ -222,6 +228,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Nice { pid, value } => nice(pid, value),
         Command::Run(args) => run_limited(args),
         Command::Watch(args) => watch(args),
+        Command::Top { interval } => {
+            if !(interval > 0.0 && interval.is_finite()) {
+                anyhow::bail!("--interval must be a positive number of seconds");
+            }
+            lpm::tui::run(Duration::from_secs_f64(interval))?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

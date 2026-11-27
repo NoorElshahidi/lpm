@@ -499,3 +499,10 @@ fn watch_never_acts_on_itself() {
     let text = stdout(&out);
     assert!(text.contains("LPM itself") && !text.contains("-> stopped"), "{text}");
 }
+
+#[test]
+fn top_without_a_terminal_says_so() {
+    let out = lpm(&["top"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("terminal"), "{}", stderr(&out));
+}

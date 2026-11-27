@@ -13,5 +13,6 @@ pub mod rules;
 pub mod sample;
 pub mod select;
 pub mod tree;
+pub mod tui;
 pub mod users;
 pub mod watch;
