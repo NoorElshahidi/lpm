@@ -5,4 +5,5 @@
 //! (reading) or `control` / `limits` (acting).
 
 pub mod procfs;
+pub mod sample;
 pub mod users;
