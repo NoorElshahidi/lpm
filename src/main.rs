@@ -504,11 +504,21 @@ fn run_limited(args: RunArgs) -> Result<ExitCode> {
     let mut note = |line: &str| eprintln!("lpm: {line}");
     let (status, report) = match limits::run(&args.command, &limits, None, &mut note) {
         Ok(result) => result,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("lpm: {}: command not found", args.command[0]);
-            return Ok(ExitCode::from(127));
+        // Exit codes as a shell uses them: 127 not found, 126 can't run.
+        Err(limits::RunError::Start(e)) => {
+            let program = &args.command[0];
+            let (code, why) = match (e.kind(), e.raw_os_error()) {
+                (std::io::ErrorKind::NotFound, _) => (127, "command not found".to_string()),
+                (_, Some(libc::EACCES)) => (126, "permission denied (is it executable?)".to_string()),
+                (_, Some(libc::EPERM)) => {
+                    (126, "permission denied: only root (CAP_SYS_NICE) can set a negative nice".to_string())
+                }
+                _ => (126, e.to_string()),
+            };
+            eprintln!("lpm: {program}: {why}");
+            return Ok(ExitCode::from(code));
         }
-        Err(e) => return Err(explain_permission(e, "set these limits")).context("starting the command"),
+        Err(e @ limits::RunError::Setup(_)) => return Err(e.into()),
     };
     use std::os::unix::process::ExitStatusExt;
     if report.oom_kills > 0 {

@@ -23,7 +23,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::output::human_bytes;
 
@@ -54,6 +54,27 @@ pub struct Report {
     pub peak_memory: Option<u64>,
 }
 
+/// Why `run` failed, so the caller can answer like a shell does.
+#[derive(Debug)]
+pub enum RunError {
+    /// Preparing the limits failed (cgroup files, bad arguments).
+    Setup(io::Error),
+    /// The command could not be started: not found, not executable, or a
+    /// limit the kernel refused (EPERM from setpriority/setrlimit).
+    Start(io::Error),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Setup(e) => write!(f, "setting up limits: {e}"),
+            RunError::Start(e) => write!(f, "starting the command: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
 /// Runs `argv` under `limits` and waits for it. `cgroup_root` defaults to
 /// `/sys/fs/cgroup`. `note` hears how each limit was applied, before the
 /// command starts, so a long-running job doesn't hide that information.
@@ -62,8 +83,9 @@ pub fn run(
     limits: &Limits,
     cgroup_root: Option<&Path>,
     note: &mut dyn FnMut(&str),
-) -> io::Result<(ExitStatus, Report)> {
-    let (program, args) = argv.split_first().ok_or_else(|| io::Error::other("no command given"))?;
+) -> Result<(ExitStatus, Report), RunError> {
+    let (program, args) =
+        argv.split_first().ok_or_else(|| RunError::Setup(io::Error::other("no command given")))?;
     let mut report = Report::default();
     let mut notes: Vec<String> = Vec::new();
 
@@ -117,23 +139,38 @@ pub fn run(
 
     // Opened now because the child can't allocate a path after fork.
     let procs_file = match &cgroup {
-        Some(cg) => Some(OpenOptions::new().write(true).open(cg.path.join("cgroup.procs"))?),
+        Some(cg) => {
+            Some(OpenOptions::new().write(true).open(cg.path.join("cgroup.procs")).map_err(RunError::Setup)?)
+        }
         None => None,
     };
     let procs_fd = procs_file.as_ref().map(|f| f.as_raw_fd());
     let nice = limits.nice;
 
+    // Like `time` and shells: while we wait, Ctrl-C goes to the child (it's
+    // in the same process group) and LPM stays to report and clean up.
+    // TERM and HUP aimed at LPM are passed on to the child.
+    let signals = WaitSignals::install();
+    let (restore_int, restore_quit) = (!signals.int_was_ignored(), !signals.quit_was_ignored());
+
     let mut command = Command::new(program);
     command.args(args);
     // SAFETY: the closure runs in the forked child before exec and only
     // makes async-signal-safe system calls (signal, write, setpriority,
-    // setrlimit) on values captured by copy. It allocates nothing.
+    // setrlimit) on plain values and a vector moved in beforehand. It
+    // allocates nothing.
     unsafe {
         command.pre_exec(move || {
-            // The parent ignores Ctrl-C while waiting; an ignored signal
-            // stays ignored across exec, so restore the default here.
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            // We ignore SIGINT/SIGQUIT while waiting, and an ignored signal
+            // stays ignored across exec. Give the child the default back,
+            // unless LPM itself was started with them ignored (a background
+            // job), in which case the child should inherit that too.
+            if restore_int {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            if restore_quit {
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            }
             if let Some(fd) = procs_fd {
                 // Writing "0" moves the writing process into the cgroup.
                 if libc::write(fd, b"0".as_ptr().cast(), 1) < 0 {
@@ -155,15 +192,16 @@ pub fn run(
         });
     }
 
-    // Like `time` and shells: Ctrl-C goes to the child, and the parent stays
-    // to report and clean up the cgroup.
-    let _ignore = IgnoreInterrupts::new();
     let spawned = command.spawn();
     drop(procs_file);
     let status = match spawned {
-        Ok(mut child) => child.wait(),
-        Err(e) => Err(e),
+        Ok(mut child) => {
+            signals.forward_to(child.id() as i32);
+            child.wait().map_err(RunError::Setup)
+        }
+        Err(e) => Err(RunError::Start(e)),
     };
+    drop(signals);
 
     if let Some(cg) = cgroup {
         report.oom_kills = cg.counter("memory.events", "oom_kill").unwrap_or(0);
@@ -175,7 +213,7 @@ pub fn run(
             note(&format!("could not remove {}: {e}", cg.path.display()));
         }
     }
-    Ok((status?, report))
+    status.map(|status| (status, report))
 }
 
 /// Exit code as a shell reports it: the code, or 128 + signal number.
@@ -278,16 +316,27 @@ impl Cgroup {
 
     /// Kills anything the command left running in the group, then removes it.
     fn remove(&self) -> io::Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
         let _ = fs::write(self.path.join("cgroup.kill"), "1");
         let mut last = Ok(());
         for _ in 0..50 {
             last = fs::remove_dir(&self.path);
-            if last.is_ok() {
-                return Ok(());
+            match &last {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         last
+    }
+}
+
+/// Any path out of `run`, including errors, removes the cgroup.
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        let _ = self.remove();
     }
 }
 
@@ -297,30 +346,72 @@ fn write_file(path: &Path, value: &str) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("writing {value:?} to {}: {e}", path.display())))
 }
 
-/// Ignores SIGINT and SIGQUIT until dropped.
-struct IgnoreInterrupts {
-    old_int: libc::sighandler_t,
-    old_quit: libc::sighandler_t,
+/// The child `lpm run` is waiting for, for the signal handler. 0 = none yet.
+static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+/// A TERM/HUP that arrived before the child existed.
+static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal(signal: libc::c_int) {
+    // Only an atomic load and kill(2): both async-signal-safe.
+    let pid = CHILD_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: kill(2) takes plain integers.
+        unsafe { libc::kill(pid, signal) };
+    } else {
+        PENDING_SIGNAL.store(signal, Ordering::SeqCst);
+    }
 }
 
-impl IgnoreInterrupts {
-    fn new() -> IgnoreInterrupts {
-        // SAFETY: installing SIG_IGN has no memory-safety requirements.
+/// While waiting for the child: ignore SIGINT/SIGQUIT (the terminal sends
+/// them to the child too) and forward SIGTERM/SIGHUP to it. Restores the
+/// previous dispositions when dropped.
+struct WaitSignals {
+    old: [(libc::c_int, libc::sighandler_t); 4],
+}
+
+impl WaitSignals {
+    fn install() -> WaitSignals {
+        CHILD_PID.store(0, Ordering::SeqCst);
+        PENDING_SIGNAL.store(0, Ordering::SeqCst);
+        let forward = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: signal(2) with SIG_IGN or a handler that only does
+        // async-signal-safe work.
         unsafe {
-            IgnoreInterrupts {
-                old_int: libc::signal(libc::SIGINT, libc::SIG_IGN),
-                old_quit: libc::signal(libc::SIGQUIT, libc::SIG_IGN),
+            WaitSignals {
+                old: [
+                    (libc::SIGINT, libc::signal(libc::SIGINT, libc::SIG_IGN)),
+                    (libc::SIGQUIT, libc::signal(libc::SIGQUIT, libc::SIG_IGN)),
+                    (libc::SIGTERM, libc::signal(libc::SIGTERM, forward)),
+                    (libc::SIGHUP, libc::signal(libc::SIGHUP, forward)),
+                ],
             }
+        }
+    }
+
+    fn int_was_ignored(&self) -> bool {
+        self.old[0].1 == libc::SIG_IGN
+    }
+
+    fn quit_was_ignored(&self) -> bool {
+        self.old[1].1 == libc::SIG_IGN
+    }
+
+    fn forward_to(&self, pid: i32) {
+        CHILD_PID.store(pid, Ordering::SeqCst);
+        let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
+        if pending != 0 {
+            // SAFETY: kill(2) takes plain integers.
+            unsafe { libc::kill(pid, pending) };
         }
     }
 }
 
-impl Drop for IgnoreInterrupts {
+impl Drop for WaitSignals {
     fn drop(&mut self) {
-        // SAFETY: restores the handlers that were installed before.
-        unsafe {
-            libc::signal(libc::SIGINT, self.old_int);
-            libc::signal(libc::SIGQUIT, self.old_quit);
+        CHILD_PID.store(0, Ordering::SeqCst);
+        for (signal, old) in self.old {
+            // SAFETY: restores the dispositions that were installed before.
+            unsafe { libc::signal(signal, old) };
         }
     }
 }
@@ -380,17 +471,23 @@ mod tests {
     #[test]
     fn run_applies_rlimits_and_nice_in_the_child() {
         let limits = Limits { open_files: Some(17), nice: Some(6), ..Limits::default() };
-        // The child prints its own soft NOFILE limit and nice value.
-        let argv = ["sh", "-c", "ulimit -n; cut -d' ' -f19 /proc/self/stat"].map(String::from);
+        let out = std::env::temp_dir().join(format!("lpm-limits-{}", std::process::id()));
+        // The child records its own soft NOFILE limit and nice value.
+        let script = format!("ulimit -n > {0}; cut -d' ' -f19 /proc/self/stat >> {0}", out.display());
+        let argv = ["sh".to_string(), "-c".to_string(), script];
         let (status, report) = run(&argv, &limits, None, &mut |_| {}).unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
         assert!(status.success());
+        assert_eq!(seen.split_whitespace().collect::<Vec<_>>(), vec!["17", "6"]);
         assert!(report.cgroup.is_none(), "no cgroup needed for these limits");
     }
 
     #[test]
     fn missing_program_is_an_error_not_a_panic() {
-        let err = run(&["definitely-not-a-program-xyz".to_string()], &Limits::default(), None, &mut |_| {})
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        match run(&["definitely-not-a-program-xyz".to_string()], &Limits::default(), None, &mut |_| {}) {
+            Err(RunError::Start(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected a start error, got {other:?}"),
+        }
     }
 }

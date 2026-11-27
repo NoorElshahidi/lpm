@@ -559,3 +559,45 @@ fn grace_and_an_explicit_signal_conflict() {
     let out = lpm(&["kill", &child.pid().to_string(), "-s", "KILL", "--grace", "2"]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
+
+#[test]
+fn run_on_a_non_executable_file_says_permission_denied() {
+    let path = std::env::temp_dir().join(format!("lpm-noexec-{}.sh", std::process::id()));
+    std::fs::write(&path, "#!/bin/sh\necho hi\n").unwrap();
+    let out = lpm(&["run", "--", path.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(126), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("permission denied") && !err.contains("nice"), "{err}");
+}
+
+#[test]
+fn run_forwards_sigterm_to_the_command() {
+    let mut lpm_run = Command::new(env!("CARGO_BIN_EXE_lpm"))
+        .args(["run", "--", "sh", "-c", "exec sleep 31.390"])
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(300));
+    unsafe { libc::kill(lpm_run.id() as i32, libc::SIGTERM) };
+    let start = std::time::Instant::now();
+    let status = lpm_run.wait().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "lpm reports the child's death");
+    sleep(Duration::from_millis(100));
+    let rows = json_rows(&lpm(&["list", "--name", "31.390", "--json"]));
+    assert!(rows.iter().all(|r| r["state"] == "Zombie"), "command was stopped too: {rows:?}");
+}
+
+#[test]
+fn run_keeps_sigint_ignored_when_it_was_ignored() {
+    let lpm_bin = env!("CARGO_BIN_EXE_lpm");
+    let probe = "grep SigIgn /proc/self/status";
+    let ignored = |script: String| -> bool {
+        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mask = text.split_whitespace().nth(1).expect("SigIgn line");
+        u64::from_str_radix(mask, 16).unwrap() & (1 << (libc::SIGINT - 1)) != 0
+    };
+    assert!(ignored(format!("trap '' INT; exec {lpm_bin} run -- sh -c '{probe}'")));
+    assert!(!ignored(format!("exec {lpm_bin} run -- sh -c '{probe}'")));
+}
