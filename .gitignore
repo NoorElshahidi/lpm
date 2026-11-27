@@ -12,3 +12,8 @@ docs/superpowers/
 .DS_Store
 # Core dumps from processes killed in tests
 core
+# Video build outputs (large files)
+/video/out/
+/video/slides/png/
+/video/slides/*.pdf
+/video/slides/fig-*.tex
