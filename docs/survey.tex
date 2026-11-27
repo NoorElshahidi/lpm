@@ -1,0 +1,408 @@
+\documentclass[11pt,a4paper]{article}
+
+% One font family (Latin Modern), black only. Emphasis by weight and size.
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{pgfplots}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+\pgfplotsset{compat=1.18}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcommand{\yes}{$\bullet$}
+\newcommand{\partly}{$\circ$}
+\newcommand{\no}{--}
+
+\begin{document}
+
+% ---------------------------------------------------------------- cover
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\Large CSCE 3401 Operating Systems, Fall 2026\par}
+\vspace{1.5cm}
+{\Huge\bfseries LPM: Linux Process Manager\par}
+\vspace{0.5cm}
+{\Large Phase I: Survey of Linux process management\par}
+\vspace{2.5cm}
+
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+\textbf{Member} & \textbf{ID} & \textbf{Role} \\
+\midrule
+Member 1 & ID & Team lead. \cmd{/proc} parsing, CPU sampling, architecture and integration. Owns the background and gap-analysis sections. \\
+Member 2 & ID & Process control: signals, safeguards, renice, resource limits and cgroups. Owns the security and pitfalls section. \\
+Member 3 & ID & Terminal UI, the watchdog rule engine, usability testing. Owns the UI/UX and user-practice sections. \\
+Member 4 & ID & Testing, benchmarks, documentation. Owns the tool survey tables, references and editing. \\
+\bottomrule
+\end{tabularx}
+
+\vfill
+{\large November 2026\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ---------------------------------------------------------------- 1
+\section{Background: the Linux process model}
+
+A process is a program in execution~\cite{osc}. A program on disk is passive; it becomes a process when it is loaded into memory and given a program counter, registers, a stack, a heap and a set of resources such as open files. Two processes can run the same program and still be separate, with their own data, heap and stack.
+
+\subsection{The process control block}
+
+The kernel represents each process with a \emph{process control block} (PCB). The textbook lists its contents as the process state, process number, program counter and registers, CPU-scheduling information, memory-management information, accounting information and I/O status~\cite[\S3.1.3]{osc}. In Linux the PCB is \cmd{struct task\_struct}. User programs cannot read kernel memory, but the kernel publishes most PCB fields as text under \cmd{/proc/<pid>/}. Table~\ref{tab:pcb} shows where each part of the PCB appears. Every tool in this survey, from \cmd{ps} to the GNOME System Monitor, reads these files; the textbook calls this the \emph{counter} approach to monitoring, as opposed to \emph{tracing}~\cite[\S2.10.2]{osc}.
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+\textbf{PCB field (textbook)} & \textbf{Where Linux exposes it} \\
+\midrule
+Process state & \cmd{/proc/<pid>/stat} field 3 (\cmd{R S D T Z I}) \\
+Process number, parent & \cmd{stat} fields 1 and 4 (PID, PPID) \\
+CPU-scheduling information & \cmd{stat} fields 18, 19, 41 (priority, nice, policy) \\
+Memory-management information & \cmd{stat} fields 23--24, \cmd{/proc/<pid>/statm}, \cmd{maps} \\
+Accounting information & \cmd{stat} fields 14, 15, 22 (user ticks, kernel ticks, start time) \\
+I/O status information & \cmd{/proc/<pid>/fd/}, \cmd{/proc/<pid>/io} \\
+Program counter, registers & Not exposed; saved only during a context switch \\
+\bottomrule
+\end{tabularx}
+\caption{The textbook PCB and its Linux counterparts.}
+\label{tab:pcb}
+\end{table}
+
+\subsection{Process states}
+
+The textbook uses five states: new, ready, running, waiting and terminated~\cite[\S3.1.2]{osc}. Linux reports a letter instead. Figure~\ref{fig:states} puts the two side by side. Two Linux states have no textbook equivalent: \emph{stopped} (\cmd{T}), entered on \cmd{SIGSTOP} or under a debugger, and the split of waiting into interruptible (\cmd{S}) and uninterruptible (\cmd{D}) sleep. A process in \cmd{D} ignores signals until its I/O finishes, which is why ``\cmd{kill -9} doesn't work'' is a frequent complaint.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  st/.style={draw, rounded corners=2pt, minimum width=2.6cm, minimum height=0.9cm, align=center},
+  >={Stealth[length=2mm]}, font=\small]
+  \node[st] (new)   at (0,0)     {new\\\footnotesize (during \cmd{fork})};
+  \node[st] (ready) at (4,0)     {ready\\\footnotesize \cmd{R} (runnable)};
+  \node[st] (run)   at (8,0)     {running\\\footnotesize \cmd{R}};
+  \node[st] (term)  at (12,0)    {terminated\\\footnotesize \cmd{Z} until reaped};
+  \node[st] (wait)  at (4,-2.8)  {waiting\\\footnotesize \cmd{S} or \cmd{D}};
+  \node[st] (stop)  at (11,-2.8) {stopped\\\footnotesize \cmd{T} (Linux)};
+  \draw[->] (new) -- node[above]{admitted} (ready);
+  \draw[->] (ready) to[bend left=18] node[above]{dispatch} (run);
+  \draw[->] (run) to[bend left=18] node[below]{preempted} (ready);
+  \draw[->] (run) -- node[above]{\cmd{exit()}} (term);
+  \draw[->] (run.south) -- node[right, pos=0.85]{I/O wait} (wait.north east);
+  \draw[->] (wait.north) -- node[left]{completed} (ready.south);
+  \draw[->] ([xshift=9mm]run.south) to[bend right=15] node[left, pos=0.35]{\cmd{SIGSTOP}} (stop.west);
+  \draw[->] (stop.north) to[bend right=15] node[above right]{\cmd{SIGCONT}} (run.south east);
+\end{tikzpicture}
+\caption{Textbook process states (Fig.~3.2 of \cite{osc}) with the letter Linux shows for each.}
+\label{fig:states}
+\end{figure}
+
+\subsection{Creation, termination, zombies and orphans}
+
+A process is created with \cmd{fork()}, which copies the parent, and usually followed by \cmd{exec()}, which replaces the child's memory with a new program~\cite[\S3.3.1]{osc}. The child inherits the parent's scheduling attributes and resources such as open files. Because every process except the first has a parent, processes form a tree rooted at PID~1, which is \cmd{systemd} on most distributions. Kernel threads hang under \cmd{kthreadd}, PID~2.
+
+When a process exits, the kernel frees its memory and files but keeps its process-table entry, which holds the exit status, until the parent calls \cmd{wait()}. In between, it is a \emph{zombie}~\cite[\S3.3.2]{osc}. A zombie cannot be killed, because it is already dead; the only fix is to make its parent reap it, or to end the parent so that the orphan is re-parented to \cmd{systemd}, which reaps it. If a parent exits first, its children become orphans and are adopted the same way.
+
+\subsection{Common operations}
+
+\begin{description}[style=nextline]
+\item[Observe] List processes, read CPU and memory use, view the tree.
+\item[Signal] A signal tells a process an event happened~\cite[\S4.6.2]{osc}. \cmd{SIGTERM} asks it to exit and can be handled, so the process can clean up. \cmd{SIGKILL} and \cmd{SIGSTOP} cannot be caught or ignored. \cmd{SIGCONT} resumes a stopped process. \cmd{SIGHUP} is often used to mean ``reload configuration''.
+\item[Reprioritise] Linux's Completely Fair Scheduler (CFS) gives each task a share of CPU time weighted by its \emph{nice} value, from $-20$ (most favoured) to $+19$. Normal tasks map to global priorities 100--139 and real-time tasks to 0--99~\cite[\S5.7.1]{osc}. Only root may lower a nice value.
+\item[Contain] \cmd{setrlimit()} caps one process: address space, CPU seconds, open files, number of child processes. Control groups (cgroup v2) cap a group of processes with files such as \cmd{memory.max} and \cmd{cpu.max}~\cite{cgroupv2}.
+\item[Trace] \cmd{ptrace()} lets \cmd{strace} and \cmd{gdb} watch system calls; eBPF-based tools such as BCC do the same system-wide with less overhead~\cite[\S2.10.4]{osc}.
+\end{description}
+
+\subsection{How CPU usage is measured}
+
+The kernel keeps cumulative counters, not rates. Each timer interrupt (HZ per second, counted in \emph{jiffies}~\cite[\S1.4.3]{osc}) is charged to the running task as user or kernel time. A monitor reads \cmd{utime + stime} for a process and the total ticks in \cmd{/proc/stat}, waits, reads them again, and divides:
+\[
+\text{CPU\%} = \frac{\Delta(\text{utime} + \text{stime})}{\Delta\,\text{total ticks} \,/\, n_\text{cpu}} \times 100 .
+\]
+This is why \cmd{top} shows nothing useful on its first screen, and why \cmd{ps} reports a lifetime average instead of current load.
+
+% ---------------------------------------------------------------- 2
+\section{Survey of existing tools}
+
+We surveyed 31 commands and applications named in the course resources~\cite{muo,foss,lhint,upit,ionos,idroot,dune,lau,tp} and the man pages. Figure~\ref{fig:mentions} shows how often each was covered by the eight comparison articles. The articles are dominated by viewers; actions such as killing or renicing get a sentence each, and none of them discusses rules, policies or history.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, width=0.8\textwidth, height=8cm,
+  xmin=0, xmax=8.6, xtick={0,2,4,6,8},
+  xlabel={Number of the 8 comparison articles covering the tool},
+  symbolic y coords={btop,Stacer,Conky,Mate System Monitor,LXTask,XFCE4 Task Manager,KSysGuard / Plasma,pstree,glances,ps,htop,top,GNOME System Monitor},
+  ytick=data, y tick label style={font=\small},
+  bar width=7pt, nodes near coords, nodes near coords style={font=\small},
+  draw=black, fill=black!100,
+  axis lines*=left, enlarge y limits=0.05,
+]
+\addplot[fill=black, draw=black] coordinates {
+  (1,btop) (3,Stacer) (4,Conky) (4,Mate System Monitor) (4,LXTask) (4,XFCE4 Task Manager)
+  (5,KSysGuard / Plasma) (5,pstree) (6,glances) (6,ps) (7,htop) (7,top) (8,GNOME System Monitor)};
+\end{axis}
+\end{tikzpicture}
+\caption{Coverage of tools across the eight comparison articles in the course resources~\cite{muo,foss,lhint,upit,ionos,idroot,dune,lau}.}
+\label{fig:mentions}
+\end{figure}
+
+For each tool we give its purpose, typical workflows, strengths and limitations.
+
+\subsection{Command-line tools}
+
+\paragraph{ps.} \emph{Purpose:} a one-shot snapshot of processes. \emph{Workflows:} \cmd{ps aux | grep nginx}; \cmd{ps -ef --forest} for a tree; \cmd{ps -eo pid,rss,cmd --sort=-rss | head} in scripts. \emph{Strengths:} present on every system; custom columns make it the backbone of shell scripts. \emph{Limitations:} two option syntaxes (BSD \cmd{aux} and System~V \cmd{-ef}); \%CPU is a lifetime average; \cmd{ps | grep x} matches the \cmd{grep} itself. Several articles note it ``isn't a task manager''~\cite{lau,upit}.
+
+\paragraph{top.} \emph{Purpose:} a live view sorted by CPU. \emph{Workflows:} ``why is the machine slow'': watch, press \cmd{k} to kill, \cmd{r} to renice, \cmd{M} to sort by memory, \cmd{V} for a forest view; \cmd{top -b -n 1} in logs. \emph{Strengths:} installed by default almost everywhere~\cite{lhint,idroot}. \emph{Limitations:} single-letter commands must be memorised; you type the PID by hand to act on it, which Dunebook lists as its main drawback~\cite{dune}.
+
+\paragraph{pstree.} \emph{Purpose:} draw the parent--child tree. \emph{Strengths:} shows who started what, including threads with \cmd{-p}. \emph{Limitations:} read-only; you see the culprit but must switch tools to act.
+
+\paragraph{pgrep and pkill.} \emph{Purpose:} find or signal processes by name, user, terminal or parent. \emph{Workflows:} \cmd{pgrep -u alice python}; \cmd{pkill -HUP nginx} in log-rotation scripts. \emph{Strengths:} avoids the \cmd{ps | grep} trap; no PID copying. \emph{Limitations:} patterns over-match: \cmd{pkill -f java} also kills the IDE. There is no preview and no confirmation.
+
+\paragraph{kill and killall.} \emph{Purpose:} send a signal to a PID, or to every process with a name. \emph{Workflows:} \cmd{kill PID}, wait, then \cmd{kill -9 PID}~\cite{tp}. \emph{Strengths:} universal. \emph{Limitations:} the TERM-then-KILL escalation is manual; \cmd{killall} on Solaris kills \emph{every} process, a known trap.
+
+\paragraph{nice and renice.} \emph{Purpose:} start a command at a priority, or change a running one. \emph{Strengths:} simple and standard. \emph{Limitations:} the sign confuses people (higher nice means lower priority); only root can raise priority~\cite{muo}; no effect on I/O priority, which needs \cmd{ionice}.
+
+\paragraph{jobs, fg, bg.} \emph{Purpose:} shell job control for the current terminal. \emph{Limitations:} only for children of that shell; a background job that reads the terminal is stopped~\cite{muo}.
+
+\paragraph{strace.} \emph{Purpose:} trace the system calls and signals of a process. \emph{Workflows:} \cmd{strace -p PID} to see what a hung process is blocked on. \emph{Strengths:} often the fastest route to a root cause. \emph{Limitations:} slows the target a lot; needs ptrace permission; large output.
+
+\paragraph{lsof and vmstat.} \cmd{lsof} lists the files a process has open, which answers ``who holds this file''. \cmd{vmstat} reports system-wide memory, swap and run-queue counts and helps spot overload early~\cite{ionos}. Both are diagnostic, not management, tools.
+
+\paragraph{systemctl, systemd-run, systemd-cgls, systemd-cgtop.} \emph{Purpose:} manage services and their control groups. \emph{Workflows:} \cmd{systemctl restart nginx}; \cmd{systemd-cgls} to see which service owns a process; \cmd{systemd-run --scope -p MemoryMax=500M ./job} to run a one-off command with a cap. \emph{Strengths:} real containment through cgroups, restart policies, a stop timeout that escalates to \cmd{SIGKILL}, journald logs. \emph{Limitations:} only on systemd distributions; unit files are heavy for ad-hoc work; long property names.
+
+\subsection{Terminal (TUI) tools}
+
+\paragraph{htop.} \emph{Purpose:} an interactive, coloured \cmd{top}. \emph{Workflows:} scroll, search with \cmd{/}, filter with \cmd{\textbackslash}, tree with \cmd{F5}, kill with \cmd{F9} and a signal menu. \emph{Strengths:} mouse support, per-core meters, multi-select, works over SSH~\cite{upit}. \emph{Limitations:} not installed by default~\cite{idroot,lau}; nothing persists after you quit; no rules or limits.
+
+\paragraph{btop.} \emph{Purpose:} a dashboard with graphs for CPU, memory, disk and network~\cite{foss}. \emph{Strengths:} the best-looking terminal tool, mouse support. \emph{Limitations:} heavy for slow links; oriented to viewing.
+
+\paragraph{atop.} \emph{Purpose:} a full-screen monitor that can also \emph{record} samples to disk and replay them later. \emph{Strengths:} the standard answer to ``what happened at 3\,a.m.''. \emph{Limitations:} the replay interface is hard to learn; it runs as a daemon.
+
+\paragraph{glances.} \emph{Purpose:} a Python monitor with a terminal UI, a web UI and an API~\cite{foss,upit}. \emph{Strengths:} colour-coded threshold alerts, remote monitoring, export to CSV and time-series databases~\cite{dune}. \emph{Limitations:} ``can show an overwhelming amount of information''~\cite{lhint}; installation is harder~\cite{dune}; needs a Python runtime.
+
+\subsection{Graphical tools}
+
+\paragraph{GNOME System Monitor, Plasma System Monitor (KSysGuard), XFCE4 Task Manager, MATE System Monitor, LXTask.} \emph{Purpose:} point-and-click process lists with graphs and a right-click menu for stop, continue, kill and change priority~\cite{ionos}. \emph{Strengths:} the most approachable for new users~\cite{muo,lau}; LXTask runs on old hardware. \emph{Limitations:} need a desktop session, so they are useless over SSH, which is where most server administration happens; cannot be scripted.
+
+\paragraph{Mission Center, Stacer, Conky.} Mission Center is a newer Rust/GTK4 viewer~\cite{foss}. Stacer bundles a process list with a system cleaner and package manager. Conky draws system statistics on the desktop. None of them adds new process-management capability; they compete on presentation.
+
+% ---------------------------------------------------------------- 3
+\section{User practices and workflows}
+
+Across the articles and our own use, five jobs come up again and again. Table~\ref{tab:practice} lists them with what people do today and where it hurts.
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}p{2.4cm} L L@{}}
+\toprule
+\textbf{Job} & \textbf{What users do today} & \textbf{Pain point} \\
+\midrule
+Interactive triage & Open \cmd{top} or \cmd{htop}, sort by CPU, kill the top row & Under pressure it is easy to act on the wrong row after the list re-sorts \\
+Automation & \cmd{pgrep}, \cmd{pkill} and \cmd{ps} parsing in cron jobs & Patterns over-match; no dry run; \cmd{ps} output is fragile to parse \\
+Monitoring & Leave \cmd{htop} open, or deploy glances or Prometheus & Nothing between ``watch a screen'' and ``run a monitoring stack'' \\
+Debugging & Check the state letter, \cmd{strace -p}, read \cmd{/proc/<pid>/status} & The facts are spread across several tools and files \\
+Containment & \cmd{ulimit} in a shell, \cmd{systemd-run}, or Docker & Three interfaces with three syntaxes for one idea \\
+Clean-up & \cmd{kill}, wait, \cmd{kill -9}; zombies ``won't die'' & Escalation is manual; users signal the zombie, not its parent \\
+\bottomrule
+\end{tabularx}
+\caption{How users manage processes in practice.}
+\label{tab:practice}
+\end{table}
+
+Experienced administrators lean on the command line and scripts; newcomers use the desktop monitor~\cite{lau,upit}. Both groups switch tools in the middle of a single task: find with \cmd{htop}, inspect with \cmd{ps} or \cmd{/proc}, act with \cmd{kill}, contain with \cmd{systemd-run}.
+
+% ---------------------------------------------------------------- 4
+\section{Common and desirable capabilities}
+
+Table~\ref{tab:caps} compares twelve capabilities across representative tools. Figure~\ref{fig:coverage} totals each row. The most widely covered capabilities are viewing ones (filtering, sorting, a tree). Persistent policies, alerts and history are rare, and only \cmd{systemd} offers containment.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+\textbf{Capability} & \textbf{ps} & \textbf{top} & \textbf{htop} & \textbf{pkill} & \textbf{renice} & \textbf{systemd} & \textbf{atop} & \textbf{glances} & \textbf{GNOME} & \textbf{LPM} \\
+\midrule
+Filtering            & \yes & \partly & \yes & \yes & \no & \yes & \yes & \yes & \yes & \yes \\
+Sorting              & \yes & \yes & \yes & \no & \no & \yes & \yes & \yes & \yes & \yes \\
+Tree / dependencies  & \yes & \yes & \yes & \no & \no & \yes & \no & \yes & \yes & \yes \\
+Signals with confirm & \no & \partly & \yes & \no & \no & \no & \no & \no & \yes & \yes \\
+TERM$\to$KILL escalation & \no & \no & \no & \no & \no & \yes & \no & \no & \no & \yes \\
+Job control (stop/cont) & \no & \yes & \yes & \yes & \no & \yes & \no & \no & \yes & \yes \\
+Renice               & \no & \yes & \yes & \no & \yes & \yes & \no & \no & \yes & \yes \\
+Resource limits / cgroups & \no & \no & \no & \no & \no & \yes & \no & \no & \no & \yes \\
+Persistent policies  & \no & \no & \no & \no & \no & \yes & \no & \no & \no & \yes \\
+Alerts               & \no & \no & \no & \no & \no & \no & \no & \yes & \no & \yes \\
+History              & \no & \no & \no & \no & \no & \no & \yes & \yes & \no & \yes \\
+Machine-readable output & \yes & \partly & \no & \yes & \no & \yes & \yes & \yes & \no & \yes \\
+\bottomrule
+\end{tabular}
+\caption{Capability matrix. \yes{} supported, \partly{} partial, \no{} absent. ``systemd'' covers \cmd{systemctl}, \cmd{systemd-run} and \cmd{systemd-cgls/cgtop}. LPM is the planned tool.}
+\label{tab:caps}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, width=0.9\textwidth, height=5.5cm,
+  ymin=0, ymax=13, ytick={0,2,4,6,8,10,12},
+  ylabel={Capabilities (of 12)},
+  symbolic x coords={renice,pkill,ps,top,atop,htop,glances,GNOME,systemd,LPM},
+  xtick=data, x tick label style={font=\small, rotate=35, anchor=north east},
+  bar width=14pt, nodes near coords, nodes near coords style={font=\small},
+  axis lines*=left,
+]
+\addplot[fill=black, draw=black] coordinates {
+  (renice,1) (pkill,3) (ps,4) (top,4) (atop,4) (htop,6) (glances,6) (GNOME,6) (systemd,9) (LPM,12)};
+\end{axis}
+\end{tikzpicture}
+\caption{Full capabilities per tool from Table~\ref{tab:caps} (partial counts as zero).}
+\label{fig:coverage}
+\end{figure}
+
+Multi-host coordination appears in glances (client--server) and in fleet tools such as Ansible; we list it as desirable but out of scope.
+
+% ---------------------------------------------------------------- 5
+\section{UI/UX preferences}
+
+The textbook observes that administrators and power users prefer the command line because it is faster for them and because commands can be saved as scripts, while most desktop users stay with the GUI~\cite[\S2.2.4]{osc}. The articles agree: CLI for depth, GUI for ease~\cite{foss,upit}.
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}l L L@{}}
+\toprule
+\textbf{Interface} & \textbf{Strengths} & \textbf{Weaknesses} \\
+\midrule
+CLI & Scriptable, composable, works over SSH, easy to document & Two-step ``find PID, then act''; options must be learned \\
+TUI & Live view over SSH, no desktop needed, keyboard driven & Shortcuts must be learned; screen readers handle full-screen terminal apps poorly \\
+GUI & Discoverable, mouse, graphs & Needs a desktop session; cannot be scripted; heavier \\
+\bottomrule
+\end{tabularx}
+\caption{Interface trade-offs.}
+\end{table}
+
+\textbf{Accessibility.} Colour must never be the only signal: state letters and text labels stay visible. Keys should be mnemonic (\cmd{k} kill, \cmd{/} filter, \cmd{q} quit) with a help line always on screen. CLI output should be plain text or JSON so that both screen readers and \cmd{grep} work with it.
+
+\textbf{Preference.} A tool that offers a CLI and a TUI over one shared filter syntax lets a user explore interactively and then turn the same filter into a script.
+
+% ---------------------------------------------------------------- 6
+\section{Security, safety and pitfalls}
+
+\begin{description}[style=nextline]
+\item[Accidental kills] \cmd{pkill -f} matching more than intended; acting on the wrong row after \cmd{top} re-sorts; \cmd{killall} meaning ``everything'' on other Unix systems. \emph{Safeguards:} show what matched and ask before acting on more than one process; a dry-run mode; re-check identity before acting.
+\item[Critical processes] Signalling PID~1, the tool itself, or the user's own shell. \emph{Safeguards:} refuse PID~1 and self outright; require an explicit flag for ancestors; never signal kernel threads.
+\item[PID reuse] Between reading a PID and signalling it, the process can exit and the PID can be given to a new process. \emph{Safeguard:} identify a process by PID \emph{and} start time (PCB accounting information) and compare both just before the system call. \cmd{pidfd\_send\_signal()} closes the remaining gap.
+\item[Privilege escalation] A setuid process manager, or one that builds shell commands from process names, is an attack surface. The textbook's dual-mode argument~\cite[\S1.4.2]{osc} gives the safe design: stay in user mode, call \cmd{kill()} and \cmd{setpriority()} directly, and let the kernel decide whether the caller may act. Report \cmd{EPERM} clearly; never retry with \cmd{sudo}.
+\item[Information leaks] \cmd{/proc/<pid>/environ} and some command lines contain secrets. \emph{Safeguard:} do not show environments.
+\item[Monitor overhead] A monitor that rereads all of \cmd{/proc} too often becomes the load it reports. \emph{Safeguard:} a sensible default interval and measured overhead.
+\item[Priority side effects] Lowering the priority of a process that holds a lock can delay higher-priority processes waiting on it, a form of priority inversion~\cite[\S6.8.2]{osc}. \emph{Safeguard:} prefer graduated actions and record what was done.
+\end{description}
+
+% ---------------------------------------------------------------- 7
+\section{Gap analysis and opportunity statement}
+
+Each tool does one part of the job well. No tool puts the parts together, and five gaps stand out:
+
+\begin{enumerate}
+\item \textbf{Rules that act over time.} The textbook describes a parent that terminates a child which ``has exceeded its usage of some of the resources'', which requires a mechanism to inspect the child~\cite[\S3.3.2]{osc}. Nothing standard does this for arbitrary processes short of a cron script; glances only alerts.
+\item \textbf{Safe bulk actions.} \cmd{pkill} has no preview or confirmation; \cmd{htop} has confirmation but no pattern actions.
+\item \textbf{Lightweight history.} Only \cmd{atop} and glances keep history, and both need extra setup.
+\item \textbf{Ad-hoc containment.} Limiting a single command means \cmd{ulimit} or \cmd{systemd-run}, two unrelated interfaces.
+\item \textbf{Explaining state.} Tools show \cmd{Z} or \cmd{D} but do not say what it means or which process can fix it.
+\end{enumerate}
+
+\textbf{Opportunity statement.} LPM will be a single static binary, written in Rust, with a scriptable CLI and a live TUI sharing one filter syntax. It will make every destructive action safe by default, explain process state in textbook terms, contain commands with limits and cgroups, and run a small rule engine that can alert, renice, stop or kill a process that stays over a threshold, with a history log.
+
+% ---------------------------------------------------------------- 8
+\section{Preliminary functional requirements}
+
+\subsection*{Must have}
+\begin{enumerate}[label=FR\arabic*.]
+\item List processes with PID, PPID, user, state, nice, threads, CPU\%, memory and command.
+\item Filter by user, name, state and parent; sort by any column; limit the row count.
+\item Show the process tree, for the whole system or under one PID.
+\item Show one process in detail, grouped like the PCB: state, scheduling, memory, accounting, I/O.
+\item Send signals by PID or pattern; TERM then KILL after a grace period; stop and continue; terminate a whole subtree.
+\item Safeguards: refuse PID~1, self and kernel threads; confirm multi-process actions; dry run; PID-reuse check; explain zombies.
+\item Change the nice value.
+\end{enumerate}
+\subsection*{Should have}
+\begin{enumerate}[label=FR\arabic*.,resume]
+\item Interactive TUI: live refresh, sort, filter, tree toggle, kill and renice with confirmation.
+\item Run a command under resource limits: memory, CPU time, open files, child processes; cgroup v2 when available.
+\item Watchdog rules: condition, duration and graduated action (alert, renice, stop, kill).
+\item History log in JSON Lines.
+\item JSON output for scripts.
+\end{enumerate}
+\subsection*{Could have (future)}
+Multi-host view, \cmd{pidfd}-based signalling, per-thread view, I/O statistics.
+
+\subsection*{Non-functional}
+\begin{itemize}
+\item One static executable; no daemon or runtime required.
+\item Overhead below 1\% of one CPU at a one-second refresh.
+\item Never crash when a process disappears mid-read; clear errors and non-zero exit codes.
+\item Response time at the TUI predictable, not only fast on average~\cite[\S5.2]{osc}.
+\end{itemize}
+
+% ---------------------------------------------------------------- 9
+\section{Summary}
+
+Linux process tools are mature but split by job: \cmd{ps} and \cmd{pgrep} for scripts, \cmd{top} and \cmd{htop} for live triage, \cmd{systemd} for containment, \cmd{atop} and glances for history and alerts, desktop monitors for beginners. The comparison articles in our reading list review viewers almost exclusively. The gaps are in what you can \emph{do} safely: bulk actions without a preview, no time-based policies, and containment that needs a unit file. We recommend a Rust CLI and TUI that reads \cmd{/proc} directly, guards every destructive action, explains process state using the textbook model, and adds a rule engine and a history log.
+
+% ---------------------------------------------------------------- refs
+\begin{thebibliography}{99}
+\bibitem{osc} A.~Silberschatz, P.~B.~Galvin, G.~Gagne. \emph{Operating System Concepts}, 10th ed. Wiley, 2018.
+\bibitem{cgroupv2} Linux kernel documentation. \emph{Control Group v2}. \url{https://docs.kernel.org/admin-guide/cgroup-v2.html}
+\bibitem{man} Linux man-pages project: \cmd{proc\_pid\_stat(5)}, \cmd{proc(5)}, \cmd{kill(2)}, \cmd{signal(7)}, \cmd{setpriority(2)}, \cmd{setrlimit(2)}, \cmd{cgroups(7)}. \url{https://man7.org/linux/man-pages/}
+\bibitem{muo} R.~Niazi. ``Linux Process Management: The Ultimate Guide''. MakeUseOf, 2022. \url{https://www.makeuseof.com/linux-process-management/}
+\bibitem{foss} ``The 6 Best Linux Task Managers''. FOSS Linux, updated 2026. \url{https://www.fosslinux.com/27008/6-best-task-managers-for-linux.htm}
+\bibitem{lhint} N.~Kumar. ``Best Task Managers for Linux''. Linux Hint. \url{https://linuxhint.com/task-managers-linux/}
+\bibitem{upit} M.~Hasan. ``12 Best Task Managers for Linux System''. UbuntuPIT, 2025. \url{https://www.ubuntupit.com/best-linux-task-managers-reviewed-for-linux-nerds/}
+\bibitem{ionos} ``How to launch and use the Ubuntu task manager''. IONOS Digital Guide, 2023. \url{https://www.ionos.com/digitalguide/server/configuration/ubuntu-task-manager/}
+\bibitem{idroot} ``The Best Linux Task Manager''. idroot, 2022. \url{https://idroot.us/best-linux-task-manager/}
+\bibitem{dune} D.~Rathore. ``15 best Linux task managers''. Dunebook, 2020. \url{https://www.dunebook.com/best-linux-task-managers/}
+\bibitem{lau} ``10 Best Linux Task Managers''. LinuxAndUbuntu, 2017. \url{https://www.linuxandubuntu.com/home/10-best-linux-task-managers}
+\bibitem{tp} ``Unix / Linux -- Processes Management''. Tutorials Point. \url{https://www.tutorialspoint.com/unix/unix-processes.htm}
+\end{thebibliography}
+
+% ---------------------------------------------------------------- appendix
+\appendix
+\section{\texttt{/proc} files LPM reads}
+
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+\textbf{File} & \textbf{Fields used} \\
+\midrule
+\cmd{/proc/<pid>/stat} & comm, state, ppid, flags, utime, stime, priority, nice, threads, starttime, vsize, rss, policy \\
+\cmd{/proc/<pid>/status} & effective UID, voluntary and involuntary context switches \\
+\cmd{/proc/<pid>/cmdline} & NUL-separated argument vector \\
+\cmd{/proc/<pid>/cgroup} & cgroup path \\
+\cmd{/proc/<pid>/fd/} & number of open files \\
+\cmd{/proc/<pid>/task/} & thread IDs \\
+\cmd{/proc/stat} & total CPU ticks, number of CPUs \\
+\cmd{/proc/meminfo} & MemTotal \\
+\bottomrule
+\end{tabularx}
+
+\end{document}

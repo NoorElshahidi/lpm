@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
-# Render the Markdown deliverables in docs/ to PDF (and slides to PPTX).
-# Needs pandoc and typst on the host.
+# Build the PDF deliverables from LaTeX (needs tectonic) and the Phase I
+# slides from Markdown (needs pandoc).
 set -euo pipefail
 cd "$(dirname "$0")/../docs"
 
 for doc in survey report; do
-    [[ -f $doc.md ]] || continue
-    pandoc "$doc.md" -o "$doc.pdf" --pdf-engine=typst \
-        -V mainfont="Helvetica Neue" -V fontsize=10.5pt -V margin-x=2cm -V margin-y=2cm \
-        --toc --toc-depth=1
+    [[ -f $doc.tex ]] && tectonic -X compile "$doc.tex"
 done
-
-for deck in survey-slides final-slides; do
-    [[ -f $deck.md ]] || continue
-    pandoc "$deck.md" -o "$deck.pptx"
-done
+[[ -f survey-slides.md ]] && pandoc survey-slides.md -o survey-slides.pptx
+exit 0
