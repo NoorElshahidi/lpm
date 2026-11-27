@@ -12,6 +12,7 @@ use lpm::output;
 use lpm::procfs::ProcFs;
 use lpm::sample::{Row, Sampler};
 use lpm::select::{self, Filter, SortKey};
+use lpm::tree::Tree;
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +29,12 @@ struct Cli {
 enum Command {
     /// List processes (like ps, with live CPU%).
     List(ListArgs),
+    /// Show the parent/child process tree.
+    Tree {
+        /// Only the subtree under this PID.
+        #[arg(short, long)]
+        pid: Option<i32>,
+    },
 }
 
 /// Filters shared by every command that selects processes.
@@ -116,6 +123,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::List(args) => list(args),
+        Command::Tree { pid } => tree(pid),
     }
 }
 
@@ -136,6 +144,24 @@ fn list(args: ListArgs) -> Result<ExitCode> {
         println!("{}", output::json(&rows));
     } else {
         print!("{}", output::table(&rows));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn tree(root: Option<i32>) -> Result<ExitCode> {
+    let snapshot = ProcFs::system().snapshot().context("reading /proc")?;
+    let by_pid: std::collections::HashMap<i32, &lpm::procfs::Process> =
+        snapshot.processes.iter().map(|p| (p.pid, p)).collect();
+    if let Some(pid) = root.filter(|pid| !by_pid.contains_key(pid)) {
+        anyhow::bail!("no process with PID {pid}");
+    }
+    let tree = Tree::build(snapshot.processes.iter().map(|p| (p.pid, p.ppid)));
+    let lines = tree.render(root, |pid| match by_pid.get(&pid) {
+        Some(p) => format!("{pid} {} [{}]", p.comm, p.state.letter()),
+        None => pid.to_string(),
+    });
+    for line in lines {
+        println!("{line}");
     }
     Ok(ExitCode::SUCCESS)
 }

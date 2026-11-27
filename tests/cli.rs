@@ -104,3 +104,30 @@ fn bad_arguments_fail_with_a_message_on_stderr() {
     assert!(!out.status.success());
     assert!(stderr(&out).to_lowercase().contains("state"), "{}", stderr(&out));
 }
+
+#[test]
+fn tree_shows_a_grandchild_under_its_parent() {
+    // sh (child) -> sleep (grandchild); `wait` keeps sh from exec'ing.
+    let child = Spawned::sh("sleep 31.339 & wait");
+    let out = lpm(&["tree", "--pid", &child.pid().to_string()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].starts_with(&child.pid().to_string()), "{text}");
+    assert!(lines[1].starts_with("└─ ") && lines[1].contains("sleep"), "{text}");
+}
+
+#[test]
+fn tree_of_missing_pid_is_an_error() {
+    let out = lpm(&["tree", "--pid", "999999999"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("999999999"), "{}", stderr(&out));
+}
+
+#[test]
+fn whole_tree_starts_at_init() {
+    let out = lpm(&["tree"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).starts_with("1 "), "{}", stdout(&out));
+}

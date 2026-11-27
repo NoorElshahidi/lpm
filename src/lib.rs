@@ -8,4 +8,5 @@ pub mod output;
 pub mod procfs;
 pub mod sample;
 pub mod select;
+pub mod tree;
 pub mod users;
