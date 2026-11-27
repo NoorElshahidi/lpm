@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run a command inside a Linux container that has the Rust toolchain.
+# LPM reads /proc, so builds and tests have to run on Linux, not macOS.
+#
+#   scripts/dev.sh cargo test
+#   LPM_PRIVILEGED=1 scripts/dev.sh cargo test   # lets cgroup tests write /sys/fs/cgroup
+set -euo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+extra=()
+if [[ "${LPM_PRIVILEGED:-0}" == 1 ]]; then
+    extra+=(--privileged --cgroupns=private)
+fi
+
+# --init gives the container a real PID 1 that reaps orphans, like init does on a host.
+exec docker run --rm -i --init "${extra[@]}" \
+    -v "$repo":/work -w /work \
+    -v lpm-cargo-registry:/usr/local/cargo/registry \
+    -v lpm-target:/target -e CARGO_TARGET_DIR=/target \
+    rust:1-bookworm "$@"

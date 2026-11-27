@@ -1,0 +1,12 @@
+/target
+/dist/*.tar.gz
+
+# Course handout and local tooling stay out of the repo
+*.pdf
+!docs/*.pdf
+Project - Fall 2026.pdf
+.claude/
+skills/
+.agents/
+docs/superpowers/
+.DS_Store
