@@ -1,0 +1,4 @@
+$ lpm run --cpu-time 1 -- sh -c "while :; do :; done"
+lpm: CPU time limited to 1s (RLIMIT_CPU)
+lpm: killed by SIGXCPU (CPU time limit reached)
+(exit 152)

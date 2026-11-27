@@ -8,7 +8,7 @@ use ratatui::widgets::{Cell, Paragraph, Row as TableRow, Table, TableState};
 use ratatui::Frame;
 
 use super::state::App;
-use crate::output::human_bytes;
+use crate::output::{human_bytes, printable};
 use crate::procfs::{global_priority, State};
 
 const HELP: &str = "q quit  ↑↓ move  s sort  r reverse  / filter  t tree  k TERM  K KILL  z stop/cont  +/- nice  space pause";
@@ -48,7 +48,7 @@ pub fn render(frame: &mut Frame, app: &App, cpus: usize) {
             Cell::from(format!("{:.1}", row.cpu_percent)),
             Cell::from(format!("{:.1}", row.mem_percent)),
             Cell::from(human_bytes(p.rss_bytes)),
-            Cell::from(format!("{indent}{}", p.command())),
+            Cell::from(format!("{indent}{}", printable(&p.command()))),
         ])
         .style(style)
     });

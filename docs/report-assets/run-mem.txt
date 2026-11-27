@@ -1,0 +1,7 @@
+$ lpm run --mem 64M -- sh -c "head -c 300000000 /dev/zero | tail -n 1 >/dev/null"
+lpm: running in cgroup /sys/fs/cgroup/lpm/run-47-0
+lpm: memory limited by cgroup memory.max = 64M
+Killed
+lpm: killed by the kernel OOM killer: the memory.max limit was reached
+lpm: cpu used 0.05s, peak memory 64M
+(exit 137)

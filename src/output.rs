@@ -26,6 +26,12 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Replaces control characters with `?` for display. A process controls its
+/// own argv, so it can contain newlines or terminal escape sequences.
+pub fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 pub fn table(rows: &[Row]) -> String {
     let mut out = String::with_capacity(rows.len() * 96 + 96);
     let _ = writeln!(
@@ -48,7 +54,7 @@ pub fn table(rows: &[Row]) -> String {
             row.cpu_percent,
             row.mem_percent,
             human_bytes(p.rss_bytes),
-            p.command()
+            printable(&p.command())
         );
     }
     out
@@ -81,6 +87,15 @@ mod tests {
         assert_eq!(human_bytes(10 * 1024 * 1024), "10M");
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0G");
         assert_eq!(human_bytes(u64::MAX), "16777216T");
+    }
+
+    #[test]
+    fn control_characters_in_commands_are_shown_as_question_marks() {
+        // argv is arbitrary bytes: newlines would break the table and escape
+        // sequences could drive the user's terminal. ps does the same.
+        assert_eq!(printable("sh -c a\nb\tc"), "sh -c a?b?c");
+        assert_eq!(printable("evil\x1b[2Jcleared"), "evil?[2Jcleared");
+        assert_eq!(printable("café ✓"), "café ✓");
     }
 
     #[test]

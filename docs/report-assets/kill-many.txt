@@ -1,0 +1,12 @@
+$ lpm kill --name 600 --dry-run
+lpm: not signalling 1 (docker-init): PID 0/1 is init; signalling it can take the whole system down
+lpm: not signalling 7 (sh): that process started LPM (probably your shell); pass --force if you mean it
+would send SIGTERM to 8 (sleep)
+would send SIGTERM to 9 (sleep)
+would send SIGTERM to 13 (sleep)
+would send SIGTERM to 15 (sleep)
+$ lpm kill --name 600
+lpm: not signalling 1 (docker-init): PID 0/1 is init; signalling it can take the whole system down
+lpm: not signalling 7 (sh): that process started LPM (probably your shell); pass --force if you mean it
+lpm: 4 processes matched; pass --yes to signal them all, or --dry-run to see them
+(exit 1)

@@ -1,0 +1,3 @@
+$ lpm kill 10 --grace 1
+10 (sh): sent SIGTERM
+10 (sh): ignored SIGTERM, sent SIGKILL

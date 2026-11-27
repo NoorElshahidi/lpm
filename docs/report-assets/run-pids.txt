@@ -1,0 +1,5 @@
+$ lpm run --max-procs 8 -- sh -c "for i in $(seq 30); do sleep 2 & done; wait"
+lpm: running in cgroup /sys/fs/cgroup/lpm/run-51-0
+lpm: processes limited by cgroup pids.max = 8
+sh: 0: Cannot fork
+lpm: cpu used 0.00s, peak memory 2.6M

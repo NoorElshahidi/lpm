@@ -1,0 +1,2 @@
+$ lpm nice 11 15
+11 (sh): nice 0 -> 15

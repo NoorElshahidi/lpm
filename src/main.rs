@@ -268,7 +268,7 @@ fn tree(root: Option<i32>) -> Result<ExitCode> {
     }
     let tree = Tree::build(snapshot.processes.iter().map(|p| (p.pid, p.ppid)));
     let lines = tree.render(root, |pid| match by_pid.get(&pid) {
-        Some(p) => format!("{pid} {} [{}]", p.comm, p.state.letter()),
+        Some(p) => format!("{pid} {} [{}]", output::printable(&p.comm), p.state.letter()),
         None => pid.to_string(),
     });
     for line in lines {

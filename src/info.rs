@@ -8,7 +8,7 @@ use std::io;
 
 use serde::Serialize;
 
-use crate::output::human_bytes;
+use crate::output::{human_bytes, printable};
 use crate::procfs::{clock_ticks_per_second, global_priority, Boundness, Pid, ProcFs, Process, State};
 use crate::tree::Tree;
 use crate::users::Users;
@@ -132,7 +132,7 @@ pub fn render(d: &Details) -> String {
             ("Ancestry", if ancestry.is_empty() { "-".into() } else { ancestry }),
             ("Children", if d.children.is_empty() { "-".into() } else { join(&d.children) }),
             ("User", format!("{} (uid {})", d.user, p.uid)),
-            ("Command", p.command()),
+            ("Command", printable(&p.command())),
             ("State", format!("{} ({})", p.state.letter(), p.state.describe())),
         ],
     );

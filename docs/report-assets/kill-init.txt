@@ -1,0 +1,4 @@
+$ lpm kill 1
+lpm: not signalling 1 (docker-init): PID 0/1 is init; signalling it can take the whole system down
+lpm: no process left to signal
+(exit 1)

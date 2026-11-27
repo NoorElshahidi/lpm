@@ -1,0 +1,31 @@
+$ lpm info 14
+Identity
+  PID                14
+  Parent             9 sleep
+  Ancestry           9 sleep <- 7 sh <- 1 docker-init
+  Children           -
+  User               root (uid 0)
+  Command            [sh]
+  State              Z (zombie, exited but not yet reaped)
+
+CPU scheduling
+  Policy             SCHED_OTHER (CFS)
+  Priority           120 on the 0-139 scale (lower runs first)
+  Nice               0
+  Threads            1 (14)
+  Behaviour          not enough data
+  Context switches   1 voluntary, 0 involuntary
+
+Memory
+  Resident (RSS)     0B (0.0% of RAM)
+  Virtual (VSZ)      0B
+
+Accounting
+  Running for        2s
+  CPU time used      0.00s
+  cgroup             /docker/611f334d8b5836fc7bb00c049a0a89a25c5ea886f5cf2166890768beaf39264c
+
+I/O status
+  Open files         0
+
+Note: Zombie: the process has exited and only its process-table entry is left. Signals do nothing. Its parent, PID 9 (sleep), must call wait() to reap it. If the parent never does, ending the parent makes init adopt and reap it.
