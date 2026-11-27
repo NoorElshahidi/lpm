@@ -14,6 +14,4 @@ docs/superpowers/
 core
 # Video build outputs (large files)
 /video/out/
-/video/slides/png/
-/video/slides/*.pdf
-/video/slides/fig-*.tex
+/video/slides/
