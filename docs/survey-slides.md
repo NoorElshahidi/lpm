@@ -5,10 +5,8 @@ subtitle: "Phase I survey · CSCE 3401 · Fall 2026"
 
 # Team
 
-- Noor Ibrahim (900230000): lead, `/proc` parsing, CPU sampling, architecture
-- Mohamed Azouz (900225230): signals, safeguards, renice, limits and cgroups
-- Member 3: terminal UI, watchdog rules, usability testing
-- Member 4: testing, benchmarks, docs, demo video
+- Noor Ibrahim (900230000): lead, `/proc` parsing, CPU sampling, architecture, terminal UI, watchdog rules
+- Mohamed Azouz (900225230): signals, safeguards, renice, limits and cgroups, testing, benchmarks, docs
 
 # The Linux process model
 
