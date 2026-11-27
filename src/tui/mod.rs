@@ -74,31 +74,95 @@ pub fn run(interval: Duration) -> io::Result<()> {
             match app.handle(key) {
                 Command::None => {}
                 Command::Quit => return Ok(()),
-                Command::Signal(target, signal) => {
-                    let message = match procfs.process(target.pid)? {
-                        Some(p) if guard.check(&p).is_err() => {
-                            format!("not signalling {}: {}", p.pid, guard.check(&p).unwrap_err())
-                        }
-                        _ => match target.send(&procfs, signal) {
-                            Ok(()) => format!("sent {signal} to {} ({})", target.pid, target.comm),
-                            Err(e) => format!("{} ({}): {e}", target.pid, target.comm),
-                        },
-                    };
-                    app.set_message(message);
-                }
-                Command::Renice(target, nice) => {
-                    let message = match target.renice(&procfs, nice) {
-                        Ok(()) => format!("{} ({}) nice {nice}", target.pid, target.comm),
-                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                            "permission denied: only root (CAP_SYS_NICE) can lower nice values".into()
-                        }
-                        Err(e) => format!("{}: {e}", target.pid),
-                    };
-                    app.set_message(message);
-                }
+                action => app.set_message(execute(&procfs, &guard, action)),
             }
         }
     })();
     ratatui::restore();
     result
+}
+
+/// Carries out a signal or renice chosen in the UI and describes the result.
+/// The same guard as the CLI applies to both, and a failure (including the
+/// process having exited) becomes a message on screen, never an error that
+/// would close the UI.
+pub fn execute(procfs: &ProcFs, guard: &Guard, action: Command) -> String {
+    let (target, what) = match &action {
+        Command::Signal(t, signal) => (t, signal.to_string()),
+        Command::Renice(t, nice) => (t, format!("nice {nice}")),
+        Command::None | Command::Quit => return String::new(),
+    };
+    let process = match procfs.process(target.pid) {
+        Ok(Some(p)) if p.start_time == target.start_time => p,
+        Ok(_) => return format!("{} ({}) no longer exists", target.pid, target.comm),
+        Err(e) => return format!("{}: {e}", target.pid),
+    };
+    if let Err(refusal) = guard.check(&process) {
+        return format!("not changing {} ({}): {refusal}", target.pid, target.comm);
+    }
+    let result = match &action {
+        Command::Signal(t, signal) => t.send(procfs, *signal),
+        Command::Renice(t, nice) => t.renice(procfs, *nice),
+        Command::None | Command::Quit => Ok(()),
+    };
+    match result {
+        Ok(()) => format!("{} ({}): {what}", target.pid, target.comm),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            format!(
+                "{}: permission denied (only root can lower nice or touch other users' processes)",
+                target.pid
+            )
+        }
+        Err(e) => format!("{} ({}): {e}", target.pid, target.comm),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{Signal, Target};
+
+    fn guard() -> Guard {
+        Guard { self_pid: std::process::id() as i32, ancestors: vec![], force: false }
+    }
+
+    fn target(pid: i32) -> Target {
+        Target::lookup(&ProcFs::system(), pid).unwrap()
+    }
+
+    #[test]
+    fn renice_goes_through_the_guard() {
+        // Our own process stands in for any protected one.
+        let me = target(std::process::id() as i32);
+        let message = execute(&ProcFs::system(), &guard(), Command::Renice(me, 5));
+        assert!(message.contains("LPM itself"), "{message}");
+        let nice_now = ProcFs::system().process(std::process::id() as i32).unwrap().unwrap().nice;
+        assert_eq!(nice_now, 0, "nothing was changed");
+    }
+
+    #[test]
+    fn signals_go_through_the_guard() {
+        let me = target(std::process::id() as i32);
+        let message = execute(&ProcFs::system(), &guard(), Command::Signal(me, Signal::Stop));
+        assert!(message.contains("LPM itself"), "{message}");
+    }
+
+    #[test]
+    fn a_vanished_target_is_a_message_not_an_error() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let t = Target { pid: child.id() as i32, start_time: 1, comm: "true".into() };
+        child.wait().unwrap();
+        let message = execute(&ProcFs::system(), &guard(), Command::Renice(t, 3));
+        assert!(message.contains("no longer exists"), "{message}");
+    }
+
+    #[test]
+    fn renice_works_on_an_ordinary_child() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let t = target(child.id() as i32);
+        let message = execute(&ProcFs::system(), &guard(), Command::Renice(t, 4));
+        assert!(message.contains("nice 4"), "{message}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }
