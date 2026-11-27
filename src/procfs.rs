@@ -75,6 +75,52 @@ impl State {
     }
 }
 
+/// Scheduling class, field 41 of `/proc/<pid>/stat` (`SCHED_*` constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Policy {
+    /// The default CFS class (`SCHED_OTHER`).
+    Other,
+    Fifo,
+    RoundRobin,
+    Batch,
+    Idle,
+    Deadline,
+    Unknown,
+}
+
+impl Policy {
+    fn from_number(n: u32) -> Policy {
+        match n {
+            0 => Policy::Other,
+            1 => Policy::Fifo,
+            2 => Policy::RoundRobin,
+            3 => Policy::Batch,
+            5 => Policy::Idle,
+            6 => Policy::Deadline,
+            _ => Policy::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Policy::Other => "SCHED_OTHER (CFS)",
+            Policy::Fifo => "SCHED_FIFO (real-time)",
+            Policy::RoundRobin => "SCHED_RR (real-time)",
+            Policy::Batch => "SCHED_BATCH",
+            Policy::Idle => "SCHED_IDLE",
+            Policy::Deadline => "SCHED_DEADLINE",
+            Policy::Unknown => "unknown",
+        }
+    }
+}
+
+/// Converts the `priority` field of `/proc/<pid>/stat` to the kernel's
+/// global 0-139 scale: real-time tasks 0-99, normal tasks 100-139 with
+/// nice -20 at 100. Lower is more important. The kernel prints `prio - 100`.
+pub fn global_priority(stat_priority: i64) -> i64 {
+    stat_priority + 100
+}
+
 /// The subset of `/proc/<pid>/stat` that LPM uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatFields {
@@ -93,6 +139,7 @@ pub struct StatFields {
     pub vsize_bytes: u64,
     pub rss_pages: u64,
     pub kernel_thread: bool,
+    pub policy: Policy,
 }
 
 /// Parses one `/proc/<pid>/stat` line.
@@ -130,6 +177,8 @@ pub fn parse_stat(line: &str) -> io::Result<StatFields> {
         vsize_bytes: parse_num(rest[20], "vsize")?,
         rss_pages: parse_num(rest[21], "rss")?,
         kernel_thread: flags & PF_KTHREAD != 0,
+        // Field 41; missing on very old kernels, so not an error.
+        policy: rest.get(38).and_then(|f| f.parse().ok()).map_or(Policy::Unknown, Policy::from_number),
     })
 }
 
@@ -138,6 +187,60 @@ pub fn parse_stat(line: &str) -> io::Result<StatFields> {
 pub fn parse_status_euid(status: &str) -> Option<u32> {
     let line = status.lines().find(|l| l.starts_with("Uid:"))?;
     line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// `(voluntary, involuntary)` context switches from `/proc/<pid>/status`.
+pub fn parse_status_switches(status: &str) -> Option<(u64, u64)> {
+    let field = |key: &str| -> Option<u64> {
+        status.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().parse().ok())
+    };
+    Some((field("voluntary_ctxt_switches:")?, field("nonvoluntary_ctxt_switches:")?))
+}
+
+/// Whether a process mostly waits (I/O-bound) or mostly computes
+/// (CPU-bound), judged from how it gives up the CPU. A voluntary switch
+/// means it blocked; an involuntary one means its time slice ran out.
+///
+/// ponytail: lifetime totals, so a process that changed behaviour shows its
+/// average. Diff two samples if that ever matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Boundness {
+    IoBound,
+    CpuBound,
+    Mixed,
+    Unknown,
+}
+
+impl Boundness {
+    /// Fewer switches than this says nothing useful.
+    const MIN_SWITCHES: u64 = 50;
+
+    pub fn classify(switches: Option<(u64, u64)>) -> Boundness {
+        let Some((voluntary, involuntary)) = switches else {
+            return Boundness::Unknown;
+        };
+        let total = voluntary + involuntary;
+        if total < Self::MIN_SWITCHES {
+            return Boundness::Unknown;
+        }
+        let voluntary_share = voluntary as f64 / total as f64;
+        if voluntary_share >= 0.8 {
+            Boundness::IoBound
+        } else if voluntary_share <= 0.2 {
+            Boundness::CpuBound
+        } else {
+            Boundness::Mixed
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Boundness::IoBound => "I/O-bound (mostly blocks and waits)",
+            Boundness::CpuBound => "CPU-bound (mostly preempted at end of time slice)",
+            Boundness::Mixed => "mixed",
+            Boundness::Unknown => "not enough data",
+        }
+    }
 }
 
 /// Splits `/proc/<pid>/cmdline` on NUL bytes. Kernel threads have an empty
@@ -200,6 +303,9 @@ pub struct Process {
     pub rss_bytes: u64,
     pub cmdline: Vec<String>,
     pub kernel_thread: bool,
+    pub policy: Policy,
+    /// `(voluntary, involuntary)` context switches, if the kernel reports them.
+    pub switches: Option<(u64, u64)>,
 }
 
 impl Process {
@@ -289,6 +395,8 @@ impl ProcFs {
             rss_bytes: stat.rss_pages * page_size(),
             cmdline: parse_cmdline(&cmdline),
             kernel_thread: stat.kernel_thread,
+            policy: stat.policy,
+            switches: parse_status_switches(&status),
         }))
     }
 
@@ -425,6 +533,43 @@ mod tests {
     }
 
     #[test]
+    fn stat_reads_scheduling_policy_when_present() {
+        assert_eq!(parse_stat(STAT_TRICKY).unwrap().policy, Policy::Other);
+        // Same line with field 41 (policy) set to 1 = SCHED_FIFO.
+        let fifo = STAT_TRICKY.replacen(" 17 2 0 0 0 ", " 17 2 0 1 0 ", 1);
+        assert_eq!(parse_stat(&fifo).unwrap().policy, Policy::Fifo);
+        // Very old kernels stop before field 41.
+        let short = "7 (x) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0";
+        assert_eq!(parse_stat(short).unwrap().policy, Policy::Unknown);
+    }
+
+    #[test]
+    fn global_priority_follows_the_0_to_139_scale() {
+        // Kernel /proc prints prio - 100: normal tasks 0..39, real-time -100..-2.
+        assert_eq!(global_priority(20), 120); // nice 0
+        assert_eq!(global_priority(0), 100); // nice -20
+        assert_eq!(global_priority(39), 139); // nice 19
+        assert_eq!(global_priority(-100), 0); // RT priority 99
+        assert_eq!(global_priority(-2), 98); // RT priority 1
+    }
+
+    #[test]
+    fn status_reads_context_switch_counts() {
+        let status = "voluntary_ctxt_switches:\t150\nnonvoluntary_ctxt_switches:\t3\n";
+        assert_eq!(parse_status_switches(status), Some((150, 3)));
+        assert_eq!(parse_status_switches("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn boundness_needs_enough_switches_and_a_clear_ratio() {
+        assert_eq!(Boundness::classify(Some((900, 20))), Boundness::IoBound);
+        assert_eq!(Boundness::classify(Some((10, 400))), Boundness::CpuBound);
+        assert_eq!(Boundness::classify(Some((300, 250))), Boundness::Mixed);
+        assert_eq!(Boundness::classify(Some((3, 1))), Boundness::Unknown);
+        assert_eq!(Boundness::classify(None), Boundness::Unknown);
+    }
+
+    #[test]
     fn status_reads_effective_uid() {
         let status = "Name:\tbash\nState:\tS (sleeping)\nUid:\t1000\t1001\t1000\t1000\n\
             Gid:\t1000\t1000\t1000\t1000\nThreads:\t1\n";
@@ -533,6 +678,8 @@ mod tests {
         assert_eq!(me.pid, std::process::id() as Pid);
         assert!(me.threads >= 1);
         assert!(me.rss_bytes > 0);
+        assert_eq!(me.policy, Policy::Other);
+        assert!(me.switches.is_some(), "kernel reports context switches");
         assert_eq!(me.uid, unsafe { libc::geteuid() });
         let snap = procfs.snapshot().unwrap();
         assert!(snap.processes.iter().any(|p| p.pid == me.ppid || me.ppid == 0));
