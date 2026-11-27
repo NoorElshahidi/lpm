@@ -381,3 +381,121 @@ fn run_rejects_bad_input() {
     assert_eq!(out.status.code(), Some(127), "{}", stderr(&out));
     assert!(stderr(&out).contains("no-such-program-xyz"), "{}", stderr(&out));
 }
+
+fn busy(marker: &str) -> Spawned {
+    // The marker ends up in the command line so a rule can select it by name.
+    Spawned::sh(&format!("while :; do :; done # {marker}"))
+}
+
+#[test]
+fn watch_renices_a_process_that_stays_busy() {
+    let child = busy("31.370");
+    let out = lpm(&[
+        "watch",
+        "--rule",
+        "name=31.370 cpu>50 for=1s action=renice:10",
+        "--interval",
+        "0.5",
+        "--duration",
+        "3",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("renice") && text.contains(&child.pid().to_string()), "{text}");
+    assert_eq!(nice_of(child.pid()), 10);
+}
+
+#[test]
+fn watch_kill_action_ends_the_process() {
+    let mut child = busy("31.371");
+    let out =
+        lpm(&["watch", "--rule", "name=31.371 cpu>50 action=kill", "--interval", "0.5", "--duration", "2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    use std::os::unix::process::ExitStatusExt;
+    let status = child.0.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{}", stdout(&out));
+}
+
+#[test]
+fn watch_does_not_fire_before_the_duration() {
+    let child = busy("31.372");
+    let out = lpm(&[
+        "watch",
+        "--rule",
+        "name=31.372 cpu>50 for=30s action=stop",
+        "--interval",
+        "0.5",
+        "--duration",
+        "2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("stop"), "{}", stdout(&out));
+    let rows = json_rows(&lpm(&["list", "--name", "31.372", "--json"]));
+    assert_ne!(rows[0]["state"], "Stopped");
+    drop(child);
+}
+
+#[test]
+fn watch_dry_run_reports_without_acting() {
+    let child = busy("31.373");
+    let out = lpm(&[
+        "watch",
+        "--rule",
+        "name=31.373 cpu>50 action=stop",
+        "--interval",
+        "0.5",
+        "--duration",
+        "2",
+        "--dry-run",
+    ]);
+    assert!(stdout(&out).contains("would"), "{}", stdout(&out));
+    let rows = json_rows(&lpm(&["list", "--name", "31.373", "--json"]));
+    assert_ne!(rows[0]["state"], "Stopped");
+    drop(child);
+}
+
+#[test]
+fn watch_writes_a_json_lines_history() {
+    let _child = busy("31.374");
+    let log = std::env::temp_dir().join(format!("lpm-history-{}.jsonl", std::process::id()));
+    let out = lpm(&[
+        "watch",
+        "--rule",
+        "name=31.374 cpu>50 action=alert",
+        "--interval",
+        "0.5",
+        "--duration",
+        "2",
+        "--log",
+        log.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let lines: Vec<serde_json::Value> =
+        text.lines().map(|l| serde_json::from_str(l).expect("each line is JSON")).collect();
+    assert!(lines.iter().filter(|l| l["type"] == "sample").count() >= 2, "{text}");
+    assert!(lines.iter().any(|l| l["type"] == "action" && l["action"] == "Alert"), "{text}");
+    assert!(lines.iter().all(|l| l["time"].as_f64().is_some()), "{text}");
+}
+
+#[test]
+fn watch_rejects_a_bad_rule_and_needs_something_to_do() {
+    let out = lpm(&["watch", "--rule", "cpu>lots"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("lots"), "{}", stderr(&out));
+    let out = lpm(&["watch"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn watch_never_acts_on_itself() {
+    // The marker appears only in this lpm's own arguments, so the rule
+    // matches lpm itself and nothing else. (A broader rule such as name=lpm
+    // would also stop the lpm processes of tests running in parallel.)
+    let out =
+        lpm(&["watch", "--rule", "cpu>-1 name=31.375 action=stop", "--interval", "0.3", "--duration", "1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("LPM itself") && !text.contains("-> stopped"), "{text}");
+}

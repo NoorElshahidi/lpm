@@ -47,6 +47,8 @@ enum Command {
     },
     /// Run a command with resource limits (cgroup v2 when available).
     Run(RunArgs),
+    /// Watch processes and apply rules (alert, renice, stop, kill); log history.
+    Watch(WatchArgs),
     /// Show the parent/child process tree.
     Tree {
         /// Only the subtree under this PID.
@@ -164,6 +166,28 @@ struct RunArgs {
     command: Vec<String>,
 }
 
+#[derive(Args)]
+struct WatchArgs {
+    /// A rule, e.g. "name=ffmpeg cpu>90 for=30s action=renice:10". Repeatable.
+    #[arg(short, long = "rule", value_name = "RULE")]
+    rules: Vec<String>,
+    /// File with one rule per line (# comments allowed).
+    #[arg(long, value_name = "FILE")]
+    rules_file: Option<std::path::PathBuf>,
+    /// Seconds between samples.
+    #[arg(short, long, default_value_t = 1.0)]
+    interval: f64,
+    /// Stop after this many seconds (default: run until Ctrl-C).
+    #[arg(long, value_name = "SECONDS")]
+    duration: Option<f64>,
+    /// Append a JSON Lines history of samples and actions to this file.
+    #[arg(long, value_name = "FILE")]
+    log: Option<std::path::PathBuf>,
+    /// Report what rules would do without doing it.
+    #[arg(long)]
+    dry_run: bool,
+}
+
 /// State letters from `--state`, e.g. `ZD`.
 #[derive(Clone)]
 struct States(Vec<char>);
@@ -197,6 +221,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Kill(args) => kill(args),
         Command::Nice { pid, value } => nice(pid, value),
         Command::Run(args) => run_limited(args),
+        Command::Watch(args) => watch(args),
     }
 }
 
@@ -442,4 +467,47 @@ fn run_limited(args: RunArgs) -> Result<ExitCode> {
     }
     let code = limits::shell_exit_code(status);
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+}
+
+fn watch(args: WatchArgs) -> Result<ExitCode> {
+    use lpm::rules::{parse_rules, Rule};
+    let mut rules = Vec::new();
+    if let Some(path) = &args.rules_file {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        rules.extend(parse_rules(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?);
+    }
+    for text in &args.rules {
+        rules.push(Rule::parse(text).map_err(|e| anyhow::anyhow!("rule {text:?}: {e}"))?);
+    }
+    if rules.is_empty() && args.log.is_none() {
+        anyhow::bail!("nothing to do: give --rule, --rules-file or --log");
+    }
+    if !(args.interval > 0.0 && args.interval.is_finite()) {
+        anyhow::bail!("--interval must be a positive number of seconds");
+    }
+    let mut log_file = match &args.log {
+        Some(path) => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("opening {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let options = lpm::watch::Options {
+        interval: Duration::from_secs_f64(args.interval),
+        duration: args.duration.map(|d| Duration::from_secs_f64(d.max(0.0))),
+        dry_run: args.dry_run,
+    };
+    eprintln!("lpm: watching with {} rule(s) every {}s", rules.len(), args.interval);
+    let mut stdout = std::io::stdout();
+    lpm::watch::run(
+        ProcFs::system(),
+        rules,
+        &options,
+        &mut stdout,
+        log_file.as_mut().map(|f| f as &mut dyn std::io::Write),
+    )?;
+    Ok(ExitCode::SUCCESS)
 }
