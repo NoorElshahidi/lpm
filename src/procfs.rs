@@ -1,0 +1,541 @@
+//! Reads process information from `/proc`.
+//!
+//! `/proc/<pid>/` is the kernel's view of each process control block. The
+//! parsers here are pure functions over file contents so they can be tested
+//! with fixed strings; `ProcFs` adds the file reading on top and takes a root
+//! directory so tests can point it at a fake tree.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::Serialize;
+
+pub type Pid = i32;
+
+/// Set in the `flags` field of `/proc/<pid>/stat` for kernel threads.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Scheduler state, the third field of `/proc/<pid>/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum State {
+    Running,
+    Sleeping,
+    DiskSleep,
+    Stopped,
+    Traced,
+    Zombie,
+    Dead,
+    Idle,
+    Other(char),
+}
+
+impl State {
+    pub fn from_letter(letter: char) -> State {
+        match letter {
+            'R' => State::Running,
+            'S' => State::Sleeping,
+            'D' => State::DiskSleep,
+            'T' => State::Stopped,
+            't' => State::Traced,
+            'Z' => State::Zombie,
+            'X' | 'x' => State::Dead,
+            'I' => State::Idle,
+            other => State::Other(other),
+        }
+    }
+
+    pub fn letter(self) -> char {
+        match self {
+            State::Running => 'R',
+            State::Sleeping => 'S',
+            State::DiskSleep => 'D',
+            State::Stopped => 'T',
+            State::Traced => 't',
+            State::Zombie => 'Z',
+            State::Dead => 'X',
+            State::Idle => 'I',
+            State::Other(c) => c,
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            State::Running => "running",
+            State::Sleeping => "sleeping",
+            State::DiskSleep => "uninterruptible wait (usually I/O)",
+            State::Stopped => "stopped",
+            State::Traced => "stopped by debugger",
+            State::Zombie => "zombie (exited, parent has not reaped it)",
+            State::Dead => "dead",
+            State::Idle => "idle kernel thread",
+            State::Other(_) => "unknown",
+        }
+    }
+}
+
+/// The subset of `/proc/<pid>/stat` that LPM uses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatFields {
+    pub pid: Pid,
+    pub comm: String,
+    pub state: State,
+    pub ppid: Pid,
+    pub utime: u64,
+    pub stime: u64,
+    pub priority: i64,
+    pub nice: i32,
+    pub threads: u32,
+    /// Clock ticks after boot. Together with the PID this identifies a
+    /// process even if the PID is later reused.
+    pub start_time: u64,
+    pub vsize_bytes: u64,
+    pub rss_pages: u64,
+    pub kernel_thread: bool,
+}
+
+/// Parses one `/proc/<pid>/stat` line.
+///
+/// `comm` sits in parentheses and may itself contain spaces and `)`, so the
+/// fields after it are found by splitting at the *last* `)`.
+pub fn parse_stat(line: &str) -> io::Result<StatFields> {
+    let open = line.find('(').ok_or_else(|| bad("stat: missing '('"))?;
+    let close = line.rfind(')').ok_or_else(|| bad("stat: missing ')'"))?;
+    if close < open {
+        return Err(bad("stat: malformed comm"));
+    }
+    let pid = parse_num(line[..open].trim(), "pid")?;
+    let comm = line[open + 1..close].to_string();
+
+    // rest[0] is field 3 (state); field N is rest[N - 3].
+    let rest: Vec<&str> = line[close + 1..].split_whitespace().collect();
+    if rest.len() < 22 {
+        return Err(bad("stat: too few fields"));
+    }
+    let state_letter = rest[0].chars().next().ok_or_else(|| bad("stat: empty state"))?;
+    let flags: u64 = parse_num(rest[6], "flags")?;
+
+    Ok(StatFields {
+        pid,
+        comm,
+        state: State::from_letter(state_letter),
+        ppid: parse_num(rest[1], "ppid")?,
+        utime: parse_num(rest[11], "utime")?,
+        stime: parse_num(rest[12], "stime")?,
+        priority: parse_num(rest[15], "priority")?,
+        nice: parse_num(rest[16], "nice")?,
+        threads: parse_num(rest[17], "num_threads")?,
+        start_time: parse_num(rest[19], "starttime")?,
+        vsize_bytes: parse_num(rest[20], "vsize")?,
+        rss_pages: parse_num(rest[21], "rss")?,
+        kernel_thread: flags & PF_KTHREAD != 0,
+    })
+}
+
+/// Effective UID from `/proc/<pid>/status` (second column of `Uid:`), the
+/// same user `ps` shows.
+pub fn parse_status_euid(status: &str) -> Option<u32> {
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Splits `/proc/<pid>/cmdline` on NUL bytes. Kernel threads have an empty
+/// command line.
+pub fn parse_cmdline(raw: &[u8]) -> Vec<String> {
+    let raw = raw.strip_suffix(b"\0").unwrap_or(raw);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(|&b| b == 0).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect()
+}
+
+/// Machine-wide CPU time from `/proc/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuTotals {
+    /// Sum of every column of the aggregate `cpu` line, in clock ticks.
+    pub total_ticks: u64,
+    pub cpus: usize,
+}
+
+pub fn parse_cpu_totals(stat: &str) -> io::Result<CpuTotals> {
+    let mut total_ticks = None;
+    let mut cpus = 0;
+    for line in stat.lines() {
+        let mut cols = line.split_whitespace();
+        match cols.next() {
+            Some("cpu") => {
+                total_ticks = Some(cols.filter_map(|c| c.parse::<u64>().ok()).sum());
+            }
+            Some(name) if name.starts_with("cpu") => cpus += 1,
+            _ => {}
+        }
+    }
+    let total_ticks = total_ticks.ok_or_else(|| bad("/proc/stat: no cpu line"))?;
+    Ok(CpuTotals { total_ticks, cpus: cpus.max(1) })
+}
+
+/// `MemTotal` from `/proc/meminfo`, in bytes.
+pub fn parse_mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// One process as LPM sees it: the parsed stat line plus owner and argv.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Process {
+    pub pid: Pid,
+    pub ppid: Pid,
+    pub comm: String,
+    pub state: State,
+    pub uid: u32,
+    pub priority: i64,
+    pub nice: i32,
+    pub threads: u32,
+    pub utime: u64,
+    pub stime: u64,
+    pub start_time: u64,
+    pub vsize_bytes: u64,
+    pub rss_bytes: u64,
+    pub cmdline: Vec<String>,
+    pub kernel_thread: bool,
+}
+
+impl Process {
+    /// Full command line, or `[comm]` for kernel threads, like `ps`.
+    pub fn command(&self) -> String {
+        if self.cmdline.is_empty() {
+            format!("[{}]", self.comm)
+        } else {
+            self.cmdline.join(" ")
+        }
+    }
+
+    pub fn cpu_ticks(&self) -> u64 {
+        self.utime + self.stime
+    }
+}
+
+/// Everything read from `/proc` at one moment.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub taken_at: Instant,
+    pub cpu: CpuTotals,
+    pub mem_total_bytes: u64,
+    pub processes: Vec<Process>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcFs {
+    root: PathBuf,
+}
+
+impl ProcFs {
+    pub fn new(root: impl AsRef<Path>) -> ProcFs {
+        ProcFs { root: root.as_ref().to_path_buf() }
+    }
+
+    pub fn system() -> ProcFs {
+        ProcFs::new("/proc")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn pid_dir(&self, pid: Pid) -> PathBuf {
+        self.root.join(pid.to_string())
+    }
+
+    pub fn pids(&self) -> io::Result<Vec<Pid>> {
+        let mut pids = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            if let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    /// Reads one process. `Ok(None)` means it no longer exists, which is
+    /// normal: processes exit all the time while we are reading.
+    pub fn process(&self, pid: Pid) -> io::Result<Option<Process>> {
+        let dir = self.pid_dir(pid);
+        let stat = match vanished_is_none(fs::read_to_string(dir.join("stat")))? {
+            Some(text) => parse_stat(&text)?,
+            None => return Ok(None),
+        };
+        let Some(status) = vanished_is_none(fs::read_to_string(dir.join("status")))? else {
+            return Ok(None);
+        };
+        let Some(cmdline) = vanished_is_none(fs::read(dir.join("cmdline")))? else {
+            return Ok(None);
+        };
+
+        Ok(Some(Process {
+            pid: stat.pid,
+            ppid: stat.ppid,
+            comm: stat.comm,
+            state: stat.state,
+            uid: parse_status_euid(&status).unwrap_or(u32::MAX),
+            priority: stat.priority,
+            nice: stat.nice,
+            threads: stat.threads,
+            utime: stat.utime,
+            stime: stat.stime,
+            start_time: stat.start_time,
+            vsize_bytes: stat.vsize_bytes,
+            rss_bytes: stat.rss_pages * page_size(),
+            cmdline: parse_cmdline(&cmdline),
+            kernel_thread: stat.kernel_thread,
+        }))
+    }
+
+    pub fn cpu_totals(&self) -> io::Result<CpuTotals> {
+        parse_cpu_totals(&fs::read_to_string(self.root.join("stat"))?)
+    }
+
+    pub fn snapshot(&self) -> io::Result<Snapshot> {
+        let cpu = self.cpu_totals()?;
+        let mem_total_bytes =
+            fs::read_to_string(self.root.join("meminfo")).ok().and_then(|m| parse_mem_total(&m)).unwrap_or(0);
+        let pids = self.pids()?;
+        let mut processes = Vec::with_capacity(pids.len());
+        for pid in pids {
+            // One unreadable or malformed process must not hide all the others.
+            if let Ok(Some(process)) = self.process(pid) {
+                processes.push(process);
+            }
+        }
+        Ok(Snapshot { taken_at: Instant::now(), cpu, mem_total_bytes, processes })
+    }
+}
+
+pub fn page_size() -> u64 {
+    // SAFETY: sysconf has no preconditions and only reads a system constant.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 {
+        size as u64
+    } else {
+        4096
+    }
+}
+
+pub fn clock_ticks_per_second() -> u64 {
+    // SAFETY: as above.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks > 0 {
+        ticks as u64
+    } else {
+        100
+    }
+}
+
+/// Maps "file is gone" errors to `None`. ESRCH shows up when the process
+/// exits while the kernel is producing the file.
+fn vanished_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(field: &str, name: &str) -> io::Result<T> {
+    field.parse().map_err(|_| bad(&format!("stat: bad {name} {field:?}")))
+}
+
+fn bad(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    // Real line from a kernel, with a comm that contains a space and a ')'.
+    const STAT_TRICKY: &str = "4242 (my (weird) prog) S 1 4242 4242 0 -1 4194560 120 0 0 0 \
+        37 12 0 0 20 5 3 0 98765 10485760 256 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 \
+        0 17 2 0 0 0 0 0";
+
+    #[test]
+    fn stat_parses_comm_with_spaces_and_parens() {
+        let stat = parse_stat(STAT_TRICKY).unwrap();
+        assert_eq!(stat.pid, 4242);
+        assert_eq!(stat.comm, "my (weird) prog");
+        assert_eq!(stat.state, State::Sleeping);
+        assert_eq!(stat.ppid, 1);
+        assert_eq!(stat.utime, 37);
+        assert_eq!(stat.stime, 12);
+        assert_eq!(stat.priority, 20);
+        assert_eq!(stat.nice, 5);
+        assert_eq!(stat.threads, 3);
+        assert_eq!(stat.start_time, 98765);
+        assert_eq!(stat.vsize_bytes, 10_485_760);
+        assert_eq!(stat.rss_pages, 256);
+        assert!(!stat.kernel_thread);
+    }
+
+    #[test]
+    fn stat_flags_mark_kernel_threads() {
+        // flags = 0x00208040 has PF_KTHREAD (0x00200000) set.
+        let line = "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 2 0 0 \
+            18446744073709551615 0 0 0 0 0 0 0 2147483647 0 0 0 0 17 0 0 0 0 0 0";
+        assert!(parse_stat(line).unwrap().kernel_thread);
+    }
+
+    #[test]
+    fn stat_negative_nice_and_every_state_letter() {
+        let cases = [
+            ('R', State::Running),
+            ('S', State::Sleeping),
+            ('D', State::DiskSleep),
+            ('T', State::Stopped),
+            ('t', State::Traced),
+            ('Z', State::Zombie),
+            ('X', State::Dead),
+            ('I', State::Idle),
+            ('W', State::Other('W')),
+        ];
+        for (letter, state) in cases {
+            let line = format!("7 (x) {letter} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 0 -10 1 0 5 0 0 0");
+            let stat = parse_stat(&line).unwrap();
+            assert_eq!(stat.state, state, "letter {letter}");
+            assert_eq!(stat.state.letter(), letter);
+            assert_eq!(stat.nice, -10);
+        }
+    }
+
+    #[test]
+    fn stat_rejects_garbage() {
+        for bad in [
+            "",
+            "12",
+            "12 (unterminated S 1",
+            "12 (x)",
+            "12 (x) S 1 2",
+            "abc (x) S 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0",
+            "12 (x) S notanumber 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0",
+        ] {
+            assert!(parse_stat(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn status_reads_effective_uid() {
+        let status = "Name:\tbash\nState:\tS (sleeping)\nUid:\t1000\t1001\t1000\t1000\n\
+            Gid:\t1000\t1000\t1000\t1000\nThreads:\t1\n";
+        assert_eq!(parse_status_euid(status), Some(1001));
+        assert_eq!(parse_status_euid("Name:\tx\n"), None);
+        assert_eq!(parse_status_euid("Uid:\tbogus\n"), None);
+    }
+
+    #[test]
+    fn cmdline_splits_on_nul_and_drops_trailing_empty() {
+        assert_eq!(parse_cmdline(b"sleep\x0030\x00"), vec!["sleep", "30"]);
+        assert_eq!(parse_cmdline(b"a\x00\x00b\x00"), vec!["a", "", "b"]);
+        assert!(parse_cmdline(b"").is_empty());
+        // Some programs rewrite argv into one space-separated string.
+        assert_eq!(parse_cmdline(b"nginx: worker process"), vec!["nginx: worker process"]);
+        // Invalid UTF-8 must not panic.
+        assert_eq!(parse_cmdline(b"\xff\xfe\x00"), vec!["\u{fffd}\u{fffd}"]);
+    }
+
+    #[test]
+    fn cpu_line_sums_all_columns_and_counts_cpus() {
+        let stat = "cpu  100 5 50 1000 20 0 3 0 0 0\n\
+            cpu0 50 2 25 500 10 0 1 0 0 0\n\
+            cpu1 50 3 25 500 10 0 2 0 0 0\n\
+            intr 12345\nctxt 999\n";
+        let cpu = parse_cpu_totals(stat).unwrap();
+        assert_eq!(cpu.total_ticks, 1178);
+        assert_eq!(cpu.cpus, 2);
+        assert!(parse_cpu_totals("intr 1\n").is_err());
+    }
+
+    #[test]
+    fn meminfo_total_in_bytes() {
+        let meminfo = "MemTotal:        2048 kB\nMemFree:  1 kB\n";
+        assert_eq!(parse_mem_total(meminfo), Some(2048 * 1024));
+        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
+    }
+
+    /// Builds a throwaway /proc-like directory under the system temp dir.
+    struct FakeProc(PathBuf);
+
+    impl FakeProc {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lpm-fake-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("stat"), "cpu  10 0 10 80 0 0 0 0 0 0\ncpu0 10 0 10 80 0 0 0 0 0 0\n")
+                .unwrap();
+            fs::write(dir.join("meminfo"), "MemTotal: 1000 kB\n").unwrap();
+            fs::create_dir(dir.join("self")).unwrap(); // non-numeric entries are ignored
+            FakeProc(dir)
+        }
+
+        fn add(&self, pid: i32, ppid: i32, comm: &str, argv: &[u8]) {
+            let p = self.0.join(pid.to_string());
+            fs::create_dir(&p).unwrap();
+            fs::write(
+                p.join("stat"),
+                format!("{pid} ({comm}) S {ppid} 0 0 0 -1 0 0 0 0 0 4 2 0 0 20 0 1 0 100 4096 3 0"),
+            )
+            .unwrap();
+            fs::write(p.join("status"), "Uid:\t0\t0\t0\t0\n").unwrap();
+            fs::write(p.join("cmdline"), argv).unwrap();
+        }
+    }
+
+    impl Drop for FakeProc {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fake_tree_snapshot_lists_numeric_dirs_and_skips_vanished() {
+        let fake = FakeProc::new("snap");
+        fake.add(1, 0, "init", b"/sbin/init\x00");
+        fake.add(20, 1, "worker", b"worker\x00--fast\x00");
+        // A process that exited between readdir and open: directory but no stat.
+        fs::create_dir(fake.0.join("30")).unwrap();
+
+        let procfs = ProcFs::new(&fake.0);
+        let mut pids = procfs.pids().unwrap();
+        pids.sort();
+        assert_eq!(pids, vec![1, 20, 30]);
+
+        assert!(procfs.process(30).unwrap().is_none());
+        assert!(procfs.process(999).unwrap().is_none());
+
+        let snap = procfs.snapshot().unwrap();
+        assert_eq!(snap.processes.len(), 2);
+        assert_eq!(snap.cpu.total_ticks, 100);
+        assert_eq!(snap.mem_total_bytes, 1000 * 1024);
+
+        let worker = snap.processes.iter().find(|p| p.pid == 20).unwrap();
+        assert_eq!(worker.ppid, 1);
+        assert_eq!(worker.comm, "worker");
+        assert_eq!(worker.cmdline, vec!["worker", "--fast"]);
+        assert_eq!(worker.uid, 0);
+        assert_eq!(worker.rss_bytes, 3 * page_size());
+    }
+
+    #[test]
+    fn real_proc_contains_this_test_process() {
+        let procfs = ProcFs::system();
+        let me = procfs.process(std::process::id() as Pid).unwrap().expect("own pid");
+        assert_eq!(me.pid, std::process::id() as Pid);
+        assert!(me.threads >= 1);
+        assert!(me.rss_bytes > 0);
+        assert_eq!(me.uid, unsafe { libc::geteuid() });
+        let snap = procfs.snapshot().unwrap();
+        assert!(snap.processes.iter().any(|p| p.pid == me.ppid || me.ppid == 0));
+        assert!(snap.cpu.cpus >= 1);
+    }
+}

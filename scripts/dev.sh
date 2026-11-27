@@ -7,14 +7,18 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+image=lpm-dev
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    docker build -q -t "$image" "$repo/scripts/docker" >/dev/null
+fi
 extra=()
 if [[ "${LPM_PRIVILEGED:-0}" == 1 ]]; then
     extra+=(--privileged --cgroupns=private)
 fi
 
 # --init gives the container a real PID 1 that reaps orphans, like init does on a host.
-exec docker run --rm -i --init "${extra[@]}" \
+exec docker run --rm -i --init ${extra[@]+"${extra[@]}"} \
     -v "$repo":/work -w /work \
     -v lpm-cargo-registry:/usr/local/cargo/registry \
     -v lpm-target:/target -e CARGO_TARGET_DIR=/target \
-    rust:1-bookworm "$@"
+    "$image" "$@"

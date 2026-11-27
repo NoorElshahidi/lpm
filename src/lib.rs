@@ -1,0 +1,8 @@
+//! LPM library: everything except argument parsing and terminal setup.
+//!
+//! Pure modules take a `Snapshot` and do no I/O, so they can be tested with
+//! hand-built data. Anything that touches the system lives in `procfs`
+//! (reading) or `control` / `limits` (acting).
+
+pub mod procfs;
+pub mod users;
