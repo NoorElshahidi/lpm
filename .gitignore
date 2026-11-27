@@ -12,6 +12,5 @@ docs/superpowers/
 .DS_Store
 # Core dumps from processes killed in tests
 core
-# Video build outputs (large files)
-/video/out/
-/video/slides/
+# Video script and production files (not part of the submission)
+/video/
