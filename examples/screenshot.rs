@@ -22,6 +22,7 @@ fn main() -> std::io::Result<()> {
     let mut sampler = Sampler::new(procfs)?;
     std::thread::sleep(Duration::from_millis(500));
     let mut app = App::new();
+    app.set_guard(lpm::control::Guard::current(&ProcFs::system(), false)?);
     app.update(sampler.sample()?);
     for key in args.iter().skip(3) {
         let code = match key.as_str() {

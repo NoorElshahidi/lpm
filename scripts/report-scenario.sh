@@ -36,4 +36,4 @@ kill -CONT $BUSY 2>/dev/null
 cd /work
 cargo run --release -q --example screenshot -- 100 14 > $A/top.txt
 cargo run --release -q --example screenshot -- 100 15 tree > $A/top-tree.txt
-cargo run --release -q --example screenshot -- 100 14 down kill > $A/top-kill.txt
+cargo run --release -q --example screenshot -- 100 14 kill > $A/top-kill.txt

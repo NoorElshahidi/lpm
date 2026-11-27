@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::control::{Signal, Target};
+use crate::control::{Guard, Signal, Target};
 use crate::procfs::{Pid, State};
 use crate::sample::Row;
 use crate::select::{sort, Filter, SortKey};
@@ -44,6 +44,9 @@ pub struct App {
     selected_pid: Option<Pid>,
     paused: bool,
     message: Option<String>,
+    /// Checked before asking, so a protected process gets an immediate
+    /// refusal instead of a y/n question for an action that would fail.
+    guard: Option<Guard>,
 }
 
 impl Default for App {
@@ -66,7 +69,23 @@ impl App {
             selected_pid: None,
             paused: false,
             message: None,
+            guard: None,
         }
+    }
+
+    pub fn set_guard(&mut self, guard: Guard) {
+        self.guard = Some(guard);
+    }
+
+    /// The selected row, unless the guard protects it (then says why).
+    fn actionable_row(&mut self) -> Option<Row> {
+        let row = self.selected_row()?.clone();
+        if let Some(Err(refusal)) = self.guard.as_ref().map(|g| g.check(&row.process)) {
+            self.message =
+                Some(format!("not changing {} ({}): {refusal}", row.process.pid, row.process.comm));
+            return None;
+        }
+        Some(row)
     }
 
     /// New sample from the sampler thread. Ignored while paused.
@@ -203,13 +222,13 @@ impl App {
     }
 
     fn ask(&mut self, signal: Signal) {
-        if let Some(row) = self.selected_row() {
+        if let Some(row) = self.actionable_row() {
             self.mode = Mode::Confirm(Target::of(&row.process), signal);
         }
     }
 
     fn renice_by(&mut self, delta: i32) -> Command {
-        let Some(row) = self.selected_row() else {
+        let Some(row) = self.actionable_row() else {
             return Command::None;
         };
         let nice = row.process.nice + delta;
@@ -421,6 +440,23 @@ mod tests {
             Command::Signal(target, Signal::Kill) => assert_eq!(target.pid, 11),
             other => panic!("expected SIGKILL, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn protected_processes_are_refused_before_asking() {
+        // Selecting a process the guard protects must not open a y/n prompt
+        // for an action that would be refused anyway.
+        let mut app = app();
+        app.set_guard(crate::control::Guard { self_pid: 11, ancestors: vec![], force: false });
+        assert_eq!(app.selected_pid(), Some(11));
+        assert_eq!(app.handle(ch('k')), Command::None);
+        assert!(app.prompt().is_none(), "no prompt for a refused target");
+        assert!(app.message().unwrap().contains("LPM itself"), "{:?}", app.message());
+        assert_eq!(app.handle(ch('+')), Command::None, "renice is refused too");
+        // An ordinary process still gets the prompt.
+        app.handle(key(KeyCode::Down));
+        app.handle(ch('k'));
+        assert!(app.prompt().is_some());
     }
 
     #[test]

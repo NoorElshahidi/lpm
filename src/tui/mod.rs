@@ -56,6 +56,7 @@ pub fn run(interval: Duration) -> io::Result<()> {
     let mut terminal = ratatui::init();
     let result = (|| -> io::Result<()> {
         let mut app = App::new();
+        app.set_guard(guard.clone());
         loop {
             match rx.try_recv() {
                 Ok(Ok(rows)) => app.update(rows),
