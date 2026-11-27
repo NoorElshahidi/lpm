@@ -45,6 +45,8 @@ enum Command {
         #[arg(allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-20..=19))]
         value: i32,
     },
+    /// Run a command with resource limits (cgroup v2 when available).
+    Run(RunArgs),
     /// Show the parent/child process tree.
     Tree {
         /// Only the subtree under this PID.
@@ -137,6 +139,31 @@ struct KillArgs {
     force: bool,
 }
 
+#[derive(Args)]
+struct RunArgs {
+    /// Memory limit, e.g. 512M or 2G.
+    #[arg(long, value_parser = lpm::limits::parse_size, value_name = "SIZE")]
+    mem: Option<u64>,
+    /// Share of one CPU in percent, e.g. 50 (needs cgroup v2).
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    cpu: Option<u32>,
+    /// Total CPU time in seconds; the command gets SIGXCPU when it runs out.
+    #[arg(long, value_name = "SECONDS")]
+    cpu_time: Option<u64>,
+    /// Maximum open files.
+    #[arg(long, value_name = "N")]
+    max_files: Option<u64>,
+    /// Maximum number of processes (stops fork bombs).
+    #[arg(long, value_name = "N")]
+    max_procs: Option<u64>,
+    /// Start at this nice value.
+    #[arg(long, allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-20..=19))]
+    nice: Option<i32>,
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
 /// State letters from `--state`, e.g. `ZD`.
 #[derive(Clone)]
 struct States(Vec<char>);
@@ -169,6 +196,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Info { pid, json } => info(pid, json),
         Command::Kill(args) => kill(args),
         Command::Nice { pid, value } => nice(pid, value),
+        Command::Run(args) => run_limited(args),
     }
 }
 
@@ -369,4 +397,49 @@ fn explain_permission(err: std::io::Error, action: &str) -> anyhow::Error {
     } else {
         err.into()
     }
+}
+
+fn run_limited(args: RunArgs) -> Result<ExitCode> {
+    use lpm::limits::{self, Limits};
+    let limits = Limits {
+        memory_bytes: args.mem,
+        cpu_seconds: args.cpu_time,
+        open_files: args.max_files,
+        max_procs: args.max_procs,
+        cpu_percent: args.cpu,
+        nice: args.nice,
+    };
+    let mut note = |line: &str| eprintln!("lpm: {line}");
+    let (status, report) = match limits::run(&args.command, &limits, None, &mut note) {
+        Ok(result) => result,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("lpm: {}: command not found", args.command[0]);
+            return Ok(ExitCode::from(127));
+        }
+        Err(e) => return Err(explain_permission(e, "set these limits")).context("starting the command"),
+    };
+    use std::os::unix::process::ExitStatusExt;
+    if report.oom_kills > 0 {
+        eprintln!("lpm: killed by the kernel OOM killer: the memory.max limit was reached");
+    } else if let Some(sig) = status.signal() {
+        let why = match sig {
+            libc::SIGXCPU => " (CPU time limit reached)",
+            libc::SIGKILL => " (SIGKILL)",
+            _ => "",
+        };
+        let name = if sig == libc::SIGXCPU { "SIGXCPU".to_string() } else { format!("signal {sig}") };
+        eprintln!("lpm: killed by {name}{why}");
+    }
+    let mut usage = Vec::new();
+    if let Some(cpu) = report.cpu_used_secs {
+        usage.push(format!("cpu used {cpu:.2}s"));
+    }
+    if let Some(peak) = report.peak_memory {
+        usage.push(format!("peak memory {}", output::human_bytes(peak)));
+    }
+    if !usage.is_empty() {
+        eprintln!("lpm: {}", usage.join(", "));
+    }
+    let code = limits::shell_exit_code(status);
+    Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }

@@ -6,6 +6,7 @@
 
 pub mod control;
 pub mod info;
+pub mod limits;
 pub mod output;
 pub mod procfs;
 pub mod sample;

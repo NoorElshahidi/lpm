@@ -13,7 +13,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
 fi
 extra=()
 if [[ "${LPM_PRIVILEGED:-0}" == 1 ]]; then
-    extra+=(--privileged --cgroupns=private)
+    extra+=(--privileged --cgroupns=host)
 fi
 
 # --init gives the container a real PID 1 that reaps orphans, like init does on a host.

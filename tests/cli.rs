@@ -326,3 +326,58 @@ fn nice_without_permission_explains_why() {
     assert!(err.contains("permission"), "{err}");
     assert!(err.contains("root"), "says who may do it: {err}");
 }
+
+#[test]
+fn run_passes_the_exit_code_through() {
+    let out = lpm(&["run", "--", "sh", "-c", "exit 3"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+}
+
+#[test]
+fn run_sets_open_file_limit_and_nice() {
+    let out = lpm(&[
+        "run",
+        "--max-files",
+        "17",
+        "--nice",
+        "6",
+        "--",
+        "sh",
+        "-c",
+        "ulimit -n; cut -d' ' -f19 /proc/self/stat",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).split_whitespace().collect::<Vec<_>>(), vec!["17", "6"]);
+}
+
+#[test]
+fn run_cpu_time_limit_stops_a_busy_loop() {
+    let start = std::time::Instant::now();
+    let out = lpm(&["run", "--cpu-time", "1", "--", "sh", "-c", "while :; do :; done"]);
+    assert!(start.elapsed() < Duration::from_secs(10), "limit enforced");
+    assert_eq!(out.status.code(), Some(128 + libc::SIGXCPU), "{}", stderr(&out));
+    assert!(stderr(&out).contains("SIGXCPU"), "{}", stderr(&out));
+}
+
+#[test]
+fn run_memory_limit_without_cgroup_falls_back_to_address_space() {
+    // tail has to hold the whole newline-free input in memory.
+    let script = "head -c 300000000 /dev/zero | tail -n 1 >/dev/null";
+    if std::env::var("LPM_CGROUP_TESTS").is_ok() {
+        return; // with cgroups the limit is memory.max; covered in cgroup tests
+    }
+    let out = lpm(&["run", "--mem", "64M", "--", "sh", "-c", script]);
+    assert!(!out.status.success(), "allocation should fail under 64M");
+    assert!(stderr(&out).contains("RLIMIT_AS"), "says which mechanism: {}", stderr(&out));
+}
+
+#[test]
+fn run_rejects_bad_input() {
+    let out = lpm(&["run", "--mem", "lots", "--", "true"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("lots"), "{}", stderr(&out));
+
+    let out = lpm(&["run", "--", "no-such-program-xyz"]);
+    assert_eq!(out.status.code(), Some(127), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no-such-program-xyz"), "{}", stderr(&out));
+}
