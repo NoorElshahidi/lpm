@@ -34,6 +34,6 @@ ZOMBIE=$($L list --state Z --json | grep -m1 "\"pid\"" | tr -dc 0-9)
   $L run --max-procs 8 -- sh -c "for i in \$(seq 30); do sleep 2 & done; wait" 2>&1 | uniq | head -8; } > $A/run-pids.txt
 kill -CONT $BUSY 2>/dev/null
 cd /work
-cargo run --release -q --example screenshot -- 112 22 > $A/top.txt
-cargo run --release -q --example screenshot -- 112 22 tree > $A/top-tree.txt
-cargo run --release -q --example screenshot -- 112 22 down kill > $A/top-kill.txt
+cargo run --release -q --example screenshot -- 100 14 > $A/top.txt
+cargo run --release -q --example screenshot -- 100 15 tree > $A/top-tree.txt
+cargo run --release -q --example screenshot -- 100 14 down kill > $A/top-kill.txt

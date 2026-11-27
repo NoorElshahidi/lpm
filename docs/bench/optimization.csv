@@ -1,0 +1,5 @@
+stage,snapshot_2000_p50_ms,watch_1s_cpu_percent
+Baseline,27.09,1.428
+Owner via stat(),14.68,1.099
+No statx; one write per log line,14.50,0.988
+Stop at short read,11.81,0.957

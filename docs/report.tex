@@ -1,0 +1,618 @@
+\documentclass[11pt,a4paper]{article}
+
+% Two font families, black only. Latin Modern for text, Menlo for terminal
+% output (it has the box-drawing characters the tree view uses).
+\usepackage{fontspec}
+\setmainfont{lmroman10}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setmonofont{Menlo}[Scale=0.82]
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{fancyvrb}
+\usepackage{fvextra}
+\usepackage{pgfplots}
+\usepackage{pgfplotstable}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+\pgfplotsset{compat=1.18}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcommand{\osc}[1]{[OSC~\S#1]}
+\fvset{fontsize=\small, frame=lines, framesep=6pt, rulecolor=\color{black}, breaklines=true, breakanywhere=true}
+\newcommand{\shot}[2]{\VerbatimInput[label={\small #2}]{report-assets/#1.txt}}
+
+\tikzset{
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.8cm, inner sep=4pt, font=\small},
+  decision/.style={draw, diamond, aspect=2.4, align=center, inner sep=1pt, font=\small},
+  arrow/.style={-{Stealth[length=2mm]}},
+}
+
+\begin{document}
+
+% ======================================================================== cover
+\begin{titlepage}
+\centering
+\vspace*{2.5cm}
+{\Large CSCE 3401 Operating Systems, Fall 2026\par}
+\vspace{1.4cm}
+{\Huge\bfseries LPM: Linux Process Manager\par}
+\vspace{0.5cm}
+{\Large Phase II: Final report\par}
+\vspace{2.2cm}
+\begin{tabularx}{\textwidth}{@{}l l L@{}}
+\toprule
+\textbf{Member} & \textbf{ID} & \textbf{Role} \\
+\midrule
+Member 1 & ID & Team lead. \cmd{/proc} parsing, CPU sampling, architecture and integration; performance work. \\
+Member 2 & ID & Process control: signals, safeguards, renice, \cmd{lpm run} with rlimits and cgroup v2. \\
+Member 3 & ID & Terminal UI, the watchdog rule language and engine, usability testing. \\
+Member 4 & ID & Test suite, robustness and stress tests, benchmarks, documentation. \\
+\bottomrule
+\end{tabularx}
+\vfill
+{\large Source: \url{https://github.com/NoorElshahidi/lpm}\par}
+\vspace{0.3cm}
+{\large November 2026\par}
+\end{titlepage}
+
+\begin{abstract}
+\noindent LPM is a process manager for Linux written in Rust. One static executable of about 1.5\,MB offers a scriptable command line (\cmd{list}, \cmd{tree}, \cmd{info}, \cmd{kill}, \cmd{nice}, \cmd{run}, \cmd{watch}) and an interactive terminal view (\cmd{top}). Our Phase~I survey found that existing tools are strong at \emph{viewing} processes and weak at \emph{acting} on them safely. LPM therefore puts its effort into four places: safeguards on every destructive action (protected processes, PID-reuse checks, confirmation, dry runs, TERM-then-KILL escalation, cascading termination); containment of a single command with cgroup v2 or \cmd{setrlimit}; a watchdog that applies time-based rules and records a JSON Lines history; and explanations of process state in textbook terms. Every design decision is tied to a section of Silberschatz, Galvin and Gagne's \emph{Operating System Concepts}~\cite{osc}. The implementation has 157 automated tests, including tests against real zombies, processes that ignore \cmd{SIGTERM}, fork storms and 100{,}000 fuzzed inputs per parser. LPM reads the whole process table 2.7 times faster than \cmd{ps} at 2{,}000 processes, and watching once per second costs 0.96\% of one CPU core.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ======================================================================== 1
+\section{Summary of the tool}
+
+LPM reads process information from \cmd{/proc}, the kernel's text view of each process control block, and acts through system calls (\cmd{kill}, \cmd{setpriority}, \cmd{setrlimit}) and the cgroup v2 file system. Table~\ref{tab:commands} lists what it does.
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+\textbf{Command} & \textbf{What it does} \\
+\midrule
+\cmd{lpm list} & Processes with live CPU\%, memory, state, global priority and nice. Filters by name, user, state and parent; sorts by any column; JSON output. \\
+\cmd{lpm tree} & Parent/child tree, whole system or under one PID. \\
+\cmd{lpm info PID} & One process grouped like its PCB, with I/O-bound or CPU-bound classification and advice for zombies, stopped processes and uninterruptible sleep. \\
+\cmd{lpm kill} & Signals by PID or pattern with safeguards, \cmd{--dry-run}, confirmation, \cmd{--grace} escalation and \cmd{--tree} cascading termination. \\
+\cmd{lpm nice} & Changes the nice value; explains permission errors. \\
+\cmd{lpm run} & Runs a command under memory, CPU-share, CPU-time, open-file and process-count limits. \\
+\cmd{lpm watch} & Applies rules such as ``\cmd{name=ffmpeg cpu>90 for=30s action=renice:10}'' and logs history. \\
+\cmd{lpm top} & Live interactive view: sort, filter, tree, confirmed kill, stop/continue, renice. \\
+\bottomrule
+\end{tabularx}
+\caption{LPM commands.}
+\label{tab:commands}
+\end{table}
+
+% ======================================================================== 2
+\section{Revised requirements}
+
+The Phase~I survey listed twelve functional requirements. All of them are implemented. Table~\ref{tab:fr} gives each one with the tests that verify it. Two requirements grew during design after we read the textbook more closely: FR4 now classifies a process as I/O-bound or CPU-bound \osc{3.2}, and FR5 gained cascading termination \osc{3.3.2}.
+
+\begin{longtable}{@{}p{0.6cm} p{6.8cm} p{1.4cm} p{6.0cm}@{}}
+\toprule
+\textbf{ID} & \textbf{Requirement} & \textbf{Status} & \textbf{Verified by} \\
+\midrule
+\endhead
+FR1 & List processes with PID, PPID, user, state, nice, threads, CPU\%, memory, command & Done & \cmd{list\_json\_has\_parent\_and\_state}, \cmd{sampler\_measures\_a\_busy\_child} \\
+FR2 & Filter by user, name, state, parent; sort; limit & Done & 9 unit tests in \cmd{select}; \cmd{list\_limit\_and\_sort} \\
+FR3 & Process tree, whole or from a PID & Done & 9 unit tests in \cmd{tree}; \cmd{tree\_shows\_a\_grandchild\_under\_its\_parent} \\
+FR4 & Detailed view grouped like the PCB; zombie advice; I/O- vs CPU-bound & Done & \cmd{render\_groups\_fields\_like\_the\_pcb}, \cmd{info\_on\_a\_zombie\_points\_at\_the\_parent} \\
+FR5 & Signals by PID or pattern; TERM$\to$KILL; stop/continue; subtree & Done & \cmd{kill\_with\_grace\_escalates\ldots}, \cmd{kill\_tree\_takes\_the\_whole\_subtree}, \cmd{stop\_and\_continue\ldots} \\
+FR6 & Safeguards: PID 1, self, ancestors, kernel threads; confirmation; dry run; PID reuse & Done & \cmd{guard\_refuses\ldots}, \cmd{send\_refuses\_when\_pid\_was\_reused}, \cmd{kill\_many\_without\_yes\ldots} \\
+FR7 & Change nice value & Done & \cmd{nice\_changes\_the\_priority\ldots}, \cmd{nice\_without\_permission\_explains\_why} \\
+FR8 & Interactive TUI & Done & 13 state, 4 render and 4 action tests; pseudo-terminal smoke test \\
+FR9 & Run under limits; cgroup v2 when available & Done & 7 unit, 8 CLI and 4 cgroup tests \\
+FR10 & Watchdog rules with duration and graduated actions & Done & 11 rule tests, 7 \cmd{watch\_*} CLI tests \\
+FR11 & JSON Lines history & Done & \cmd{watch\_writes\_a\_json\_lines\_history} \\
+FR12 & JSON output & Done & \cmd{list\_json\ldots}, \cmd{info\_json\_and\_missing\_pid} \\
+\bottomrule
+\caption{Functional requirements and their verification.}
+\label{tab:fr}
+\end{longtable}
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}p{0.9cm} L p{4.2cm}@{}}
+\toprule
+\textbf{ID} & \textbf{Non-functional requirement} & \textbf{Measured} \\
+\midrule
+NF1 & One static executable, no runtime or daemon & 1.4--1.6\,MB, musl, static (x86\_64 and aarch64) \\
+NF2 & Watching at 1\,s costs under 1\% of one core & 0.96\% $\pm$ 0.03 (Fig.~\ref{fig:overhead}) \\
+NF3 & Faster than \cmd{ps} at reading the process table & 2.7$\times$ faster at 2{,}000 processes (Fig.~\ref{fig:latency}) \\
+NF4 & Predictable latency, not just a good mean \osc{5.2} & p95 within 25\% of p50 at every size \\
+NF5 & Never crash when processes vanish mid-read & churn tests: 400 processes created and reaped during reads \\
+NF6 & Clear errors to stderr, non-zero exit codes, data to stdout & every CLI error test checks stderr and exit status \\
+NF7 & Never panic on malformed input & 200{,}000 fuzzed and mutated inputs \\
+\bottomrule
+\end{tabularx}
+\caption{Non-functional requirements.}
+\label{tab:nfr}
+\end{table}
+
+% ======================================================================== 3
+\section{Architecture and design}
+
+\subsection{Layers}
+
+LPM is built in layers \osc{2.8.2}: each layer uses only the one below it (Fig.~\ref{fig:arch}). Code that touches the system is confined to the bottom layer. Everything above it takes data in and returns data out, so it can be tested with hand-built snapshots instead of a live kernel.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.35cm]
+  \node[box, minimum width=7.2cm] (cli) {\textbf{Command line} \quad \cmd{main.rs} (clap)};
+  \node[box, minimum width=7.2cm, right=0.3cm of cli] (tui) {\textbf{Terminal UI} \quad \cmd{tui/} (ratatui)};
+  \node[box, minimum width=14.7cm, below=of $(cli.south)!0.5!(tui.south)$] (cmds) {\textbf{Commands} \quad list \quad tree \quad info \quad kill \quad nice \quad run \quad watch \quad top};
+  \node[box, minimum width=14.7cm, below=of cmds, align=center] (pure) {\textbf{Pure logic (no I/O)}\\ \cmd{sample} CPU\% \quad \cmd{select} filter/sort \quad \cmd{tree} \quad \cmd{rules} evaluator \quad \cmd{info} layout \quad \cmd{output}};
+  \node[box, minimum width=4.7cm, below=0.35cm of pure.south west, anchor=north west] (procfs) {\textbf{procfs}\\ reads \cmd{/proc}};
+  \node[box, minimum width=4.7cm, right=0.3cm of procfs] (control) {\textbf{control}\\ signals, renice, guard};
+  \node[box, minimum width=4.7cm, right=0.3cm of control] (limits) {\textbf{limits}\\ rlimits, cgroup v2};
+  \node[box, minimum width=14.7cm, below=of control, fill=black!8] (kernel) {\textbf{Linux kernel} \quad \cmd{/proc} \quad \cmd{kill(2)} \quad \cmd{setpriority(2)} \quad \cmd{setrlimit(2)} \quad \cmd{fork}/\cmd{exec}/\cmd{wait} \quad \cmd{/sys/fs/cgroup}};
+  \draw[arrow] (cli.south) -- (cli.south |- cmds.north);
+  \draw[arrow] (tui.south) -- (tui.south |- cmds.north);
+  \draw[arrow] (cmds) -- (pure);
+  \foreach \n in {procfs, control, limits} { \draw[arrow] (\n.north |- pure.south) -- (\n.north); \draw[arrow] (\n) -- (\n.south |- kernel.north); }
+\end{tikzpicture}
+\caption{Layered architecture. Arrows point from a layer to the layer it uses.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Data structures}
+
+\begin{description}[style=nextline]
+\item[\cmd{Process}] One process as read from \cmd{/proc}, field for field the textbook PCB \osc{3.1.3}: identity (PID, PPID, command), state, CPU-scheduling information (priority, nice, policy, threads), memory (RSS, virtual size) and accounting (user and system ticks, start time). Built from \cmd{/proc/<pid>/stat} and \cmd{cmdline}; the owner comes from the directory's UID.
+\item[\cmd{Snapshot}] Every process plus the machine's total CPU ticks and RAM at one instant. Two snapshots give CPU\%:
+\[ \text{CPU\%}_p = \frac{\Delta(\text{utime}_p + \text{stime}_p)}{\Delta\,\text{total ticks} / n_\text{cpu}} \times 100 . \]
+A process that appears in the second snapshot only, or whose start time changed (PID reuse), is charged all of its ticks, since all of them were used in the interval.
+\item[\cmd{Row}] A \cmd{Process} with derived CPU\%, memory\% and user name. Every view, filter, rule and the TUI work on rows.
+\item[\cmd{Tree}] Two hash maps (PID$\to$parent, PID$\to$sorted children) built in $O(n)$ from (PID, PPID) pairs \osc{1.9}. Walks use an explicit stack, so a pathological 100{,}000-deep fork chain cannot overflow the call stack.
+\item[\cmd{Target}] A process identified by \emph{(PID, start time)}. It is re-read before every system call, so a recycled PID is never signalled.
+\item[\cmd{Plan}] For bulk actions, the candidate processes split into \emph{act}, \emph{refused} (with the reason) and \emph{zombies}, decided before anything is sent so the user can see it first.
+\item[\cmd{Evaluator}] A hash map from (rule, PID, start time) to (matching since, already fired). A rule fires once per episode, after its condition has held for its \cmd{for=} duration.
+\item[\cmd{App}] The TUI's state: rows, sort key, filter, tree flag, mode (normal, filter, confirm) and the selected \emph{PID}. Selection follows the process, not the row index.
+\end{description}
+
+\subsection{The kill path}
+
+Figure~\ref{fig:kill} shows how \cmd{lpm kill} turns a request into signals. All decisions happen before the first signal, so \cmd{--dry-run} and the confirmation see exactly what will happen.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.42cm, every node/.style={font=\small}]
+  \node[box] (in) {PIDs and/or filter};
+  \node[box, below=of in] (tree) {\cmd{--tree}: add descendants (parents first)};
+  \node[box, below=of tree] (guard) {Guard + state check for each process};
+  \node[box, right=1.2cm of guard, align=left] (refuse) {refused: PID $\le$ 1, self,\\ancestor, kernel thread\\zombie: name the parent};
+  \node[decision, below=0.5cm of guard] (dry) {dry run?};
+  \node[box, right=1.2cm of dry] (print) {print plan, exit 0};
+  \node[decision, below=0.5cm of dry] (many) {more than one\\and no \cmd{--yes}?};
+  \node[box, right=1.2cm of many, align=left] (ask) {terminal: ask y/N\\no terminal: refuse};
+  \node[box, below=0.5cm of many, align=center] (freeze) {\cmd{--tree}: SIGSTOP all (freeze), then re-scan\\and freeze children forked since the snapshot};
+  \node[box, below=of freeze] (send) {re-check start time, send signal};
+  \node[box, below=of send] (thaw) {\cmd{--tree}: SIGCONT the ones we froze};
+  \node[box, below=of thaw] (grace) {\cmd{--grace}: one shared deadline, then SIGKILL survivors};
+  \draw[arrow] (in) -- (tree);
+  \draw[arrow] (tree) -- (guard);
+  \draw[arrow] (guard) -- (refuse);
+  \draw[arrow] (guard) -- (dry);
+  \draw[arrow] (dry) -- node[above]{yes} (print);
+  \draw[arrow] (dry) -- node[left]{no} (many);
+  \draw[arrow] (many) -- node[above]{yes} (ask);
+  \draw[arrow] (many) -- node[left]{no} (freeze);
+  \draw[arrow] (ask.south) |- node[pos=0.25, right]{y} (freeze.east);
+  \draw[arrow] (freeze) -- (send);
+  \draw[arrow] (send) -- (thaw);
+  \draw[arrow] (thaw) -- (grace);
+\end{tikzpicture}
+\caption{Flow of \cmd{lpm kill}.}
+\label{fig:kill}
+\end{figure}
+
+\subsection{Process creation in \cmd{lpm run}}
+
+\cmd{lpm run} follows the textbook's fork, exec, wait sequence \osc{3.3.1}, shown in Fig.~\ref{fig:run}. The limits are set in the child between \cmd{fork} and \cmd{exec}, so the new program starts already contained and its children inherit the limits. In a multithreaded parent, only async-signal-safe system calls are allowed in that window \osc{4.6.1}. Everything that allocates memory (paths, opening \cmd{cgroup.procs}) is therefore done in the parent first, and the child only calls \cmd{signal}, \cmd{write}, \cmd{setpriority} and \cmd{setrlimit}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[every node/.style={font=\small}]
+  \node[font=\small\bfseries] at (0,0) {Parent (LPM)};
+  \node[font=\small\bfseries] at (8,0) {Child};
+  \draw[dashed] (0,-0.3) -- (0,-8.9);
+  \draw[dashed] (8,-0.3) -- (8,-8.9);
+  \node[box, fill=white, text width=5.6cm] at (0,-1.0) {create cgroup, write \cmd{memory.max}, \cmd{pids.max}, \cmd{cpu.max}; open \cmd{cgroup.procs}};
+  \node[box, fill=white, text width=5.6cm] at (0,-2.6) {ignore SIGINT and SIGQUIT (like \cmd{time}); forward SIGTERM and SIGHUP to the child};
+  \draw[arrow] (0,-3.7) -- node[above]{\cmd{fork()}} (8,-3.7);
+  \node[box, fill=white, text width=5.6cm] at (8,-4.9) {restore SIGINT unless LPM inherited it ignored; \cmd{write("0")} to \cmd{cgroup.procs}; \cmd{setpriority}; \cmd{setrlimit}};
+  \node[box, fill=white, text width=5.6cm] at (8,-6.4) {\cmd{exec()} the command};
+  \node[box, fill=white, text width=5.6cm] at (0,-6.4) {\cmd{wait()}};
+  \draw[arrow] (8,-7.3) -- node[above]{exit status or signal} (0,-7.3);
+  \node[box, fill=white, text width=5.6cm] at (0,-8.2) {read \cmd{memory.events}, \cmd{cpu.stat}; kill leftovers (\cmd{cgroup.kill}); remove cgroup; report};
+\end{tikzpicture}
+\caption{\cmd{lpm run}: fork, set up the child, exec, wait.}
+\label{fig:run}
+\end{figure}
+
+Group limits need cgroup v2. Without it (no root, read-only mount) LPM falls back to per-process limits and says so, because they mean something different:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}p{2.6cm} p{4.6cm} L@{}}
+\toprule
+\textbf{Option} & \textbf{cgroup v2} & \textbf{Fallback and why it is weaker} \\
+\midrule
+\cmd{--mem} & \cmd{memory.max} (resident memory, OOM kill) & \cmd{RLIMIT\_AS}: caps \emph{virtual} size, which is larger than RSS, so it is stricter than asked \\
+\cmd{--max-procs} & \cmd{pids.max} (this group only) & \cmd{RLIMIT\_NPROC}: counts all of the user's processes; root ignores it \\
+\cmd{--cpu} & \cmd{cpu.max} (CFS bandwidth) & none; a rate limit needs the scheduler \\
+\cmd{--cpu-time}, \cmd{--max-files}, \cmd{--nice} & not needed & per-process by nature: \cmd{RLIMIT\_CPU}, \cmd{RLIMIT\_NOFILE}, \cmd{setpriority} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Concurrency model}
+
+The command-line tools are single-threaded. They have nothing to keep responsive, and sequential code is the easiest to test and debug \osc{4.8}. The TUI uses two threads (Fig.~\ref{fig:threads}), for the responsiveness benefit the textbook describes \osc{4.1.2}: reading \cmd{/proc} on a busy machine takes milliseconds, and the keyboard must not stall while it happens.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[every node/.style={font=\small}]
+  \node[box, text width=3.6cm] (s) {\textbf{Sampler thread}\\ loop: sleep interval;\\ snapshot \cmd{/proc}; \cmd{send(rows)}};
+  \node[box, right=2.2cm of s, minimum height=1.6cm, text width=3.0cm] (b) {\textbf{sync\_channel(1)}\\ bounded buffer,\\ capacity 1};
+  \node[box, right=0.9cm of b, text width=3.8cm] (u) {\textbf{UI thread}\\ \cmd{try\_recv}; draw;\\ poll keys (100\,ms);\\ handle $\to$ Command};
+  \node[box, below=0.8cm of u, text width=4.3cm] (c) {control: guard, signal, renice};
+  \draw[arrow] (s) -- node[above, font=\footnotesize]{rows} node[below, font=\footnotesize]{(moved)} (b);
+  \draw[arrow] (b) -- (u);
+  \draw[arrow] (u) -- (c);
+  \draw[arrow, dashed] (u.north) to[bend right=25] node[above]{drop receiver $\Rightarrow$ next \cmd{send} fails $\Rightarrow$ sampler returns} (s.north);
+\end{tikzpicture}
+\caption{TUI threads. Ownership of each sample moves through the channel; nothing is shared.}
+\label{fig:threads}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Message passing, not shared memory} \osc{3.4, 3.6}. Each sample's ownership is \emph{moved} through the channel, which Rust's type system enforces. No data is shared, so there is no critical section and no lock. That rules out deadlock and priority inversion \osc{6.8} by construction rather than by careful locking.
+\item \textbf{A bounded buffer of one} \osc{3.6.3, 7.1.1}. If the UI falls behind, the sampler blocks on \cmd{send} instead of piling up stale samples in memory. That is the producer--consumer problem solved by the channel's built-in empty and full conditions.
+\item \textbf{Deferred cancellation} \osc{4.6.3}. The sampler is never killed asynchronously. When the UI quits it drops its receiver; the sampler's next \cmd{send} fails at a safe point and it returns.
+\item \textbf{Terminal restore.} \cmd{ratatui::init} installs a panic hook that restores the terminal, and the event loop restores it on every error path.
+\end{itemize}
+
+\subsection{Error handling}
+
+\begin{itemize}
+\item \textbf{Vanishing processes are normal, not errors.} A process can exit between listing \cmd{/proc} and opening its files. \cmd{NotFound} and \cmd{ESRCH} become ``this process is gone'' (\cmd{Ok(None)}), and a snapshot skips that process instead of failing.
+\item \textbf{Library errors are typed; the CLI adds context.} The library returns \cmd{io::Result}; \cmd{main.rs} wraps errors with \cmd{anyhow} context and prints \cmd{lpm: <message>} to stderr with exit status 1. Data goes only to stdout, so pipes stay clean.
+\item \textbf{Permission errors are explained, never worked around.} \cmd{EPERM} becomes ``only root (with CAP\_SYS\_NICE) can lower a nice value \ldots''. LPM never retries with more privilege.
+\item \textbf{No panics on external data.} There is no \cmd{unwrap} outside tests, and every parser returns an error instead of indexing blindly. Fuzzing checks this (\S\ref{sec:robust}).
+\item \textbf{Exit codes follow the shell.} \cmd{lpm run} returns the command's exit code, or $128 + $ signal number when it was killed, 127 when the program doesn't exist and 126 when it can't be executed.
+\item \textbf{Bad numbers are usage errors, not crashes.} Durations such as \cmd{--grace inf} are rejected by the argument parser with exit status 2, before anything is signalled.
+\end{itemize}
+
+\subsection{Design decisions and their defence}
+
+Table~\ref{tab:decisions} is the core of our design argument. Each row is a decision, the alternative we rejected, and the textbook section that supports it.
+
+\begin{longtable}{@{}p{4.2cm} p{3.4cm} p{7.6cm}@{}}
+\toprule
+\textbf{Decision} & \textbf{Rejected alternative} & \textbf{Why (textbook)} \\
+\midrule
+\endhead
+Stay in user mode; act only through system calls; never setuid & setuid helper, shelling out to \cmd{kill} & Dual-mode operation \osc{1.4.2}: the kernel checks every system call, so it is the security boundary. A setuid tool is the privilege-escalation path of \osc{1.6}. \\
+Read counters from \cmd{/proc} & tracing (ptrace, eBPF) & Counters are cheap and safe on production systems; tracing slows the target or needs root \osc{2.10.2--2.10.4}. \\
+Layered modules, side effects at the bottom & one large program & Layers can be built and tested one at a time \osc{2.8.2}; the cost is only function calls. \\
+Rules are data; \cmd{control} executes them & hard-coded policies & Separating policy from mechanism \osc{2.7.2}: a new policy is a new rule line, not new code. \\
+CLI first, TUI on top, one filter syntax & GUI & Administrators prefer the scriptable CLI \osc{2.2.4}; the survey shows live triage needs a view; a GUI fails over SSH. \\
+Rust & C, C++ & Handout bonus. A high-level systems language is faster to write and easier to debug \osc{2.7.3}; memory safety removes the bug classes that matter most in a privileged tool; static linking gives NF1. \\
+\cmd{info} laid out like the PCB & flat field list & The PCB groups state, scheduling, memory, accounting and I/O \osc{3.1.3}; the output teaches the model. \\
+I/O- vs CPU-bound from voluntary vs involuntary context switches; advisory only & acting on it automatically & A voluntary switch means the process blocked (waiting); an involuntary one means its time slice ran out \osc{3.2, 3.2.3, 5.1.1}. Advisory because users game automatic classifiers \osc{5.8.4}. \\
+Identify targets by (PID, start time) & PID alone & PIDs are reused once \cmd{wait()} frees them \osc{3.3.2}; start time is PCB accounting data that disambiguates. \\
+Zombies are explained, not signalled & sending SIGKILL & A zombie has already terminated; only the parent's \cmd{wait()} removes it \osc{3.3.2}. \\
+\cmd{--tree}: freeze, re-scan, signal, thaw & signal parents then children & Cascading termination \osc{3.3.2}; freezing stops a parent from respawning children mid-kill, and a frozen tree can't grow, so one re-scan finds children forked while the user was confirming. Skipped for STOP and CONT, which a thaw would undo. \\
+Default TERM; \cmd{--grace} escalates to KILL & KILL by default & TERM can be handled, so the process can clean up; KILL cannot \osc{4.6.2}. Mirrors deferred vs asynchronous cancellation \osc{4.6.3}. \\
+Limits set between fork and exec, async-signal-safe only & limiting after start & Children inherit resources and scheduling attributes \osc{3.3.1}; restricting them ``prevents any process from overloading the system by creating too many child processes''. \osc{4.6.1} for the fork/exec window. \\
+Show global priority 0--139 and the scheduling policy & nice only & Linux maps real-time tasks to 0--99 and normal tasks to 100--139 \osc{5.7.1, Fig.~5.26}. \\
+Watchdog actions graduated: alert, renice, stop, kill; renice preferred & kill on threshold & CFS gives CPU in proportion to nice weight \osc{5.7.1}, so nice 19 reduces share without the starvation of strict priority \osc{5.3.4}. \\
+Rules need a sustained duration (\cmd{for=}) & act on one sample & CPU use comes in bursts \osc{5.1.1}; one hot sample is normal behaviour. \\
+Two TUI threads; message passing over a bounded buffer; no locks & one thread, or shared state with a mutex & Responsiveness \osc{4.1.2}; bounded buffer \osc{3.6.3, 7.1.1}; no locks means no deadlock or priority inversion \osc{6.8}. \\
+Deferred cancellation of the sampler & killing the thread & \osc{4.6.3}: asynchronous cancellation can leave resources half-updated. \\
+Unit tests on fixed snapshots and integration tests on the real kernel & mocks only & Deterministic modelling vs implementation, the only fully accurate evaluation \osc{5.8.1, 5.8.4}. \\
+Report p50/p95/max latency & mean only & Interactive systems should minimise response-time variance \osc{5.2}. \\
+\bottomrule
+\caption{Design decisions with their textbook defence.}
+\label{tab:decisions}
+\end{longtable}
+
+% ======================================================================== 4
+\section{Implementation}
+
+\subsection{Language and dependencies}
+
+LPM is written in Rust (edition 2021, minimum version 1.82). Rust gives C-level speed with memory safety, a type system that enforces the TUI's no-sharing concurrency design, and easy static linking with musl. It uses five crates: \cmd{clap} (argument parsing), \cmd{anyhow} (error context in the CLI), \cmd{libc} (system call bindings), \cmd{serde}/\cmd{serde\_json} (JSON), and \cmd{ratatui}/\cmd{crossterm} (terminal UI). There is no C code. Every \cmd{unsafe} block is a single system call with a \cmd{// SAFETY:} comment explaining why it is sound.
+
+\subsection{Modules}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l r L@{}}
+\toprule
+\textbf{Module} & \textbf{Lines} & \textbf{Responsibility} \\
+\midrule
+\cmd{procfs.rs} & 745 & Parse \cmd{/proc}; read processes and snapshots \\
+\cmd{control.rs} & 464 & Signals, renice, guard, PID-reuse checks, bulk plans \\
+\cmd{tui/} & 769 & State machine, renderer, threads and event loop \\
+\cmd{limits.rs} & 396 & \cmd{lpm run}: rlimits, cgroup v2, fork/exec \\
+\cmd{rules.rs} & 398 & Rule language and evaluator \\
+\cmd{info.rs} & 295 & PCB-style detail view and state advice \\
+\cmd{select.rs}, \cmd{tree.rs} & 509 & Filters, sorting, tree \\
+\cmd{sample.rs}, \cmd{watch.rs}, \cmd{output.rs}, \cmd{users.rs} & 498 & CPU\%, watch loop, formatting, user names \\
+\cmd{main.rs} & 526 & Command-line parsing and command glue \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Line counts include each module's unit tests, which sit at the bottom of the file.
+
+\subsection{Challenges and how we solved them}
+
+\begin{enumerate}
+\item \textbf{Parsing \cmd{stat}.} The command name sits in parentheses and may itself contain spaces and \cmd{)}. We split at the \emph{last} \cmd{)}, as \cmd{proc\_pid\_stat(5)} advises, and test with the name \cmd{my (weird) prog}.
+\item \textbf{The \cmd{ps | grep} trap.} \cmd{lpm list --name X} first matched LPM's own command line. Like \cmd{pgrep}, LPM now excludes itself from name searches.
+\item \textbf{Deep process trees.} A stress test with a 100{,}000-deep fork chain overflowed the stack in the recursive tree walk. We replaced it with an explicit stack and capped the drawn indentation at 40 levels, since output size otherwise grows with the square of the depth.
+\item \textbf{Root without \cmd{CAP\_SYS\_NICE}.} Lowering a nice value failed as root inside Docker, because Docker drops that capability. The test now checks the capability (bit 23 of \cmd{CapEff}) instead of the UID, and the error message names it.
+\item \textbf{cgroup v2 in practice.} The ``no internal processes'' rule and read-only mounts make cgroups unavailable to ordinary users. LPM tries cgroup v2 first, falls back to rlimits, and tells the user which it used. The child joins its cgroup before \cmd{exec}, and leftover processes are killed with \cmd{cgroup.kill} before the group is removed.
+\item \textbf{A test that stopped other tests.} A watchdog test used the rule \cmd{name=lpm action=stop}. The guard correctly refused to stop that LPM itself, but it really did stop the LPM processes of tests running in parallel, which then hung. The guard protects init, self and ancestors by design; the test was too broad. We narrowed it and gave the test gate a timeout.
+\item \textbf{Control characters in command lines.} While producing this report, a multi-line \cmd{sh -c} script broke the table. A process controls its own argv, which can contain newlines or terminal escape sequences. LPM now shows control characters as \cmd{?}, as \cmd{ps} does, in every human-readable view.
+\item \textbf{Findings from an independent review.} Before submission we had the whole code base reviewed by a reviewer who had not written it. It found seven defects that our own tests had missed, each now fixed with a test written first: absurd durations (\cmd{--grace inf}) panicked, in one case after \cmd{SIGTERM} had already been sent; \cmd{kill --tree -s STOP} froze and then thawed the tree, undoing the STOP; \cmd{kill --ppid} was accepted and ignored; \cmd{--grace} waited for each process in turn instead of using one deadline; children forked while the user was confirming escaped \cmd{--tree}; \cmd{lpm run} misreported a non-executable file and could leave a cgroup behind on an early error; and renice in \cmd{lpm top} skipped the guard. The last one mattered most: as root, \cmd{+} on PID 1 would have succeeded. All TUI actions now go through one function that applies the guard.
+\item \textbf{Missing the overhead target.} The first measurement of \cmd{lpm watch} at 1\,s was 1.43\% of a core, above our 1\% goal. \S\ref{sec:opt} describes how we fixed it.
+\end{enumerate}
+
+% ======================================================================== 5
+\section{Usage guide}
+
+\subsection{Building and running}
+
+\begin{Verbatim}[label={\small build}]
+# On Linux, with Rust 1.82+ installed (rustup)
+cargo build --release
+./target/release/lpm --help
+
+# On any machine with Docker (builds and tests inside Linux)
+scripts/dev.sh cargo build --release
+scripts/check.sh            # rustfmt, clippy -D warnings, all tests
+scripts/build-release.sh    # static binaries: dist/lpm-linux-x86_64, -aarch64
+\end{Verbatim}
+
+The static binaries need nothing installed and run on any Linux kernel from 3.x onward.
+
+\subsection{Examples}
+
+The output below was produced by the real binary in a scenario script (\cmd{scripts/report-scenario.sh}) with a small server-like tree, a zombie whose parent never calls \cmd{wait()}, a worker that ignores \cmd{SIGTERM}, and a busy ``encoder''.
+
+\shot{list}{Listing processes (sorted by CPU)}
+\shot{tree}{The process tree. The zombie is marked [Z]; its parent is the sleep that never calls wait().}
+\shot{info-zombie}{Detail view, grouped like the PCB, with advice}
+\shot{kill-zombie}{Signalling a zombie is explained instead}
+\shot{kill-init}{Protected processes}
+\shot{kill-many}{Pattern kill: a dry run, then a refusal without --yes}
+\shot{kill-grace}{Escalation for a process that ignores SIGTERM}
+\shot{nice}{Renice}
+\shot{watch}{Watchdog: stop the encoder after two seconds above 50\% CPU}
+\shot{run-cputime}{Run with a CPU-time limit (setrlimit)}
+\shot{run-mem}{Run with a memory limit (cgroup v2, as root)}
+\shot{run-pids}{Run with a process limit: the fork storm is stopped}
+
+\subsection{Interactive view}
+
+\shot{top}{lpm top}
+\shot{top-tree}{lpm top in tree mode (t)}
+\shot{top-kill}{Pressing k asks before sending anything}
+
+Keys: \cmd{↑ ↓ PgUp PgDn Home End} move, \cmd{s} cycles the sort column, \cmd{r} reverses, \cmd{/} filters, \cmd{t} toggles the tree, \cmd{k} TERM, \cmd{K} KILL, \cmd{z} stop/continue, \cmd{+}/\cmd{-} nice, space pauses, \cmd{q} quits.
+
+% ======================================================================== 6
+\section{Testing and evaluation}
+
+\subsection{Test plan}
+
+We wrote each test before the code it checks and watched it fail first. Table~\ref{tab:tests} summarises the suite.
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}l r L@{}}
+\toprule
+\textbf{Kind} & \textbf{Tests} & \textbf{What they cover} \\
+\midrule
+Unit & 105 & Parsers on real and tricky \cmd{/proc} text; CPU\% maths (PID reuse, counters going backwards, capping); filters, sorting, tree, rules and evaluator timing with an injected clock; TUI state machine and rendering into an in-memory terminal; guard decisions; durations, sizes \\
+Functional (end-to-end) & 44 & The real binary against real processes: zombies, stubborn processes, process trees, stop/continue, renice with and without permission, limits, watchdog actions, JSON output, error messages and exit codes \\
+Robustness and stress & 4 & 100{,}000 random inputs to every parser; 100{,}000 mutated \cmd{stat} lines; snapshots while 400 processes are created and reaped; \cmd{lpm list} under churn \\
+cgroup v2 (privileged) & 4 & OOM kill at \cmd{memory.max}; fork storm stopped by \cmd{pids.max}; CPU held by \cmd{cpu.max}; cleanup when a child outlives its parent \\
+\midrule
+\textbf{Total} & \textbf{157} & All pass. The suite was run repeatedly to check for flaky timing. \\
+\bottomrule
+\end{tabularx}
+\caption{Test suite. \cmd{scripts/check.sh} runs everything except the privileged cgroup tests (\cmd{scripts/test-cgroups.sh}).}
+\label{tab:tests}
+\end{table}
+
+Every commit had to pass \cmd{rustfmt}, \cmd{clippy} with warnings as errors, and the whole test suite. Clippy caught a real defect along the way: a benchmark path that could leave a child process unreaped as a zombie.
+
+\subsection{Robustness}
+\label{sec:robust}
+
+The fuzz tests feed every parser (\cmd{stat}, \cmd{status}, \cmd{cmdline}, \cmd{/proc/stat}, \cmd{meminfo}, sizes, rules) 100{,}000 inputs from a seeded generator, biased towards the characters that matter (parentheses, digits, separators, NUL). A second test mutates a real \cmd{stat} line by truncating it, flipping bytes and inserting junk. None of the 200{,}000 inputs caused a panic. The churn tests create and reap 400 processes while snapshots are taken; every snapshot succeeded, because a vanished process becomes \cmd{None} instead of an error.
+
+\subsection{Performance}
+
+The benchmarks (\cmd{examples/bench.rs}) ran on a 6-core aarch64 Linux VM with 8\,GB of RAM and kernel 6.8, using release builds. The raw data is in \cmd{docs/bench/}.
+
+\pgfplotstableread[col sep=comma]{bench/snapshot.csv}\snapshot
+\pgfplotstableread[col sep=comma]{bench/overhead.csv}\overhead
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\textwidth, height=7cm,
+  xlabel={Processes on the system}, ylabel={Time (ms)},
+  xmin=0, ymin=0, grid=major, grid style={black!15},
+  legend pos=north west, legend cell align=left,
+]
+\addplot[black, thick, mark=*] table[x=processes, y=lpm_p50_ms] {\snapshot};
+\addlegendentry{LPM snapshot, median}
+\addplot[black, thick, dashed, mark=o] table[x=processes, y=lpm_p95_ms] {\snapshot};
+\addlegendentry{LPM snapshot, 95th percentile}
+\addplot[black, thick, densely dotted, mark=square*] table[x=processes, y=ps_p50_ms] {\snapshot};
+\addlegendentry{\cmd{ps -e}, median}
+\addplot[black, mark=triangle*, mark options={solid}] table[x=processes, y=lpm_list_p50_ms] {\snapshot};
+\addlegendentry{\cmd{lpm list} end to end, median}
+\end{axis}
+\end{tikzpicture}
+\caption{Time to read the whole process table. 200 runs per point for snapshots, 30 for whole programs.}
+\label{fig:latency}
+\end{figure}
+
+\textbf{Latency.} Reading the process table grows linearly at about 6\,µs per process (Fig.~\ref{fig:latency}). At 2{,}000 processes a snapshot takes 11.8\,ms against 32.4\,ms for \cmd{ps}. The 95th percentile stays within 25\% of the median at every size, which is the predictability the textbook asks of interactive systems \osc{5.2}. \cmd{lpm list} as a whole program, including process start-up and \emph{two} snapshots for current CPU\%, is still faster than \cmd{ps}, which reports only lifetime averages.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\textwidth, height=6.2cm,
+  xlabel={Sampling interval (s)}, ylabel={CPU (\% of one core)},
+  xmode=log, log basis x=10, xtick={0.1,0.25,0.5,1,2}, xticklabels={0.1,0.25,0.5,1,2},
+  ymin=0, grid=major, grid style={black!15},
+]
+\addplot[black, thick, mark=*, error bars/.cd, y dir=both, y explicit]
+  table[x=interval_s, y=cpu_percent, y error=cpu_stddev] {\overhead};
+\addplot[black, dashed, domain=0.08:2.5, samples=2] {1};
+\node[anchor=south west, font=\small] at (axis cs:1.2,1.05) {1\% target};
+\end{axis}
+\end{tikzpicture}
+\caption{Cost of \cmd{lpm watch} with 250 extra processes on the system (mean of 3 runs of 15\,s; error bars: standard deviation). Peak memory was 2.8--2.9\,MB at every interval.}
+\label{fig:overhead}
+\end{figure}
+
+\textbf{Overhead.} Watching costs about one sample's worth of reading \cmd{/proc} per interval, so CPU use is inversely proportional to the interval (Fig.~\ref{fig:overhead}). At the default 1\,s it is 0.96\% of one core and 2.8\,MB of memory, which meets NF2.
+
+\subsection{Optimisation: finding where the time went}
+\label{sec:opt}
+
+The first overhead measurement was 1.43\%, above the 1\% target. Rather than guess, we counted the system calls of one \cmd{lpm watch} run with \cmd{strace -c}: about 30 calls per process per sample, where about nine are needed. Three causes, fixed in turn (Fig.~\ref{fig:opt}):
+
+\begin{enumerate}
+\item Reading \cmd{/proc/<pid>/status} only for the effective UID. The kernel formats about fifty fields to produce that file. \cmd{proc(5)} documents that each \cmd{/proc/<pid>} directory is owned by the process's effective UID, so one \cmd{stat()} replaces it; \cmd{htop} does the same. The context-switch counts in \cmd{status} are now read only by \cmd{lpm info}.
+\item The standard library's \cmd{fs::read} calls \cmd{statx} to size its buffer, which is useless for \cmd{/proc} files (they report size 0). A plain open/read/close helper removed it. The history log also wrote each JSON line in fragments; it now writes each line once.
+\item A \cmd{/proc} file is generated whole by the kernel, so a read that doesn't fill the buffer has reached the end. Stopping there saves the extra read per file; \cmd{procps} relies on the same behaviour.
+\end{enumerate}
+
+\pgfplotstableread[col sep=comma]{bench/optimization.csv}\opt
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, width=0.48\textwidth, height=6cm, bar width=14pt,
+  ylabel={Snapshot, 2{,}000 procs (ms)}, ymin=0,
+  xtick=data, xticklabels={Baseline, Owner via stat, No statx, Short read},
+  x tick label style={rotate=30, anchor=north east, font=\small},
+  nodes near coords, nodes near coords style={font=\small},
+]
+\addplot[fill=black, draw=black] table[x expr=\coordindex, y=snapshot_2000_p50_ms] {\opt};
+\end{axis}
+\end{tikzpicture}
+\hfill
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, width=0.48\textwidth, height=6cm, bar width=14pt,
+  ylabel={\cmd{watch} at 1\,s (\% of a core)}, ymin=0, ymax=1.7,
+  xtick=data, xticklabels={Baseline, Owner via stat, No statx, Short read},
+  x tick label style={rotate=30, anchor=north east, font=\small},
+  nodes near coords, nodes near coords style={font=\small},
+]
+\addplot[fill=white, draw=black] table[x expr=\coordindex, y=watch_1s_cpu_percent] {\opt};
+\draw[black, dashed] (axis cs:-0.5,1) -- (axis cs:3.5,1);
+\end{axis}
+\end{tikzpicture}
+\caption{Effect of each optimisation. Snapshot time fell from 27.1 to 11.8\,ms and watch overhead from 1.43\% to 0.96\%.}
+\label{fig:opt}
+\end{figure}
+
+% ======================================================================== 7
+\section{Security and resilience}
+
+\begin{description}[style=nextline]
+\item[Least privilege] LPM is never setuid and never runs a shell. It calls \cmd{kill}, \cmd{setpriority} and \cmd{setrlimit} directly and lets the kernel decide whether the caller may act \osc{1.4.2}. Permission errors are explained, never retried with more privilege.
+\item[Protected processes] PID 0 and 1, LPM itself and kernel threads are always refused. LPM's own ancestors (usually the user's shell) need \cmd{--force}. The same guard covers \cmd{kill}, \cmd{nice}, the TUI and watchdog rules.
+\item[Wrong-process protection] Targets are (PID, start time) pairs re-checked just before each system call. In the TUI the selection follows the PID, so a re-sort can't move it onto another process.
+\item[Bulk actions] More than one target needs \cmd{--yes} or a \cmd{y} at the terminal; without a terminal LPM refuses. \cmd{--dry-run} shows the exact plan.
+\item[Untrusted text] Command lines and names are shown with control characters replaced, so a process can't inject terminal escape sequences into an administrator's screen. Environments (\cmd{/proc/<pid>/environ}) are never read.
+\item[Resilience] Vanishing processes, malformed files and unreadable entries are skipped, never fatal. \cmd{lpm run} ignores Ctrl-C while it waits (the terminal delivers it to the child), forwards \cmd{SIGTERM} and \cmd{SIGHUP} to the child so a supervisor can stop the job, and always reports and removes its cgroup. Leftover processes in a run's cgroup are killed before removal. A failed action in \cmd{lpm top} becomes a message on screen instead of closing the view.
+\item[Memory safety] Rust removes buffer overflows and use-after-free. The few \cmd{unsafe} blocks are single system calls, each with a written safety argument.
+\end{description}
+
+% ======================================================================== 8
+\section{Limitations and future work}
+
+\begin{itemize}
+\item \textbf{PID-reuse window.} Re-checking the start time leaves a window of microseconds. \cmd{pidfd\_open} with \cmd{pidfd\_send\_signal} (Linux 5.3+) would close it completely.
+\item \textbf{Group limits need root.} Without a writable cgroup v2 tree, \cmd{--mem} and \cmd{--max-procs} fall back to weaker rlimits and \cmd{--cpu} is unavailable. A systemd user-slice delegation would allow unprivileged cgroups.
+\item \textbf{Non-dumpable processes} (for example setuid programs) appear as owned by root, a documented property of \cmd{/proc} that \cmd{htop} shares.
+\item \textbf{The watchdog's kill action blocks} for up to its two-second grace period. Tracking pending kills across samples would remove the pause.
+\item \textbf{User names} come from \cmd{/etc/passwd} only; LDAP or other NSS users show as numbers.
+\item \textbf{Future features:} multi-host view, per-thread view, I/O statistics from \cmd{/proc/<pid>/io}, a replay command for the history log.
+\end{itemize}
+
+% ======================================================================== refs
+\begin{thebibliography}{9}
+\bibitem{osc} A.~Silberschatz, P.~B.~Galvin, G.~Gagne. \emph{Operating System Concepts}, 10th ed. Wiley, 2018. Cited as OSC~\S section.
+\bibitem{man} Linux man-pages project: \cmd{proc(5)}, \cmd{proc\_pid\_stat(5)}, \cmd{kill(2)}, \cmd{signal(7)}, \cmd{setpriority(2)}, \cmd{setrlimit(2)}, \cmd{cgroups(7)}. \url{https://man7.org/linux/man-pages/}
+\bibitem{cgv2} Linux kernel documentation. \emph{Control Group v2}. \url{https://docs.kernel.org/admin-guide/cgroup-v2.html}
+\bibitem{survey} LPM team. \emph{Phase I: Survey of Linux process management}, 2026 (\cmd{docs/survey.pdf}).
+\bibitem{rust} The Rust project. \emph{The Rust Reference} and standard library documentation. \url{https://doc.rust-lang.org/}
+\bibitem{ratatui} Ratatui. \url{https://ratatui.rs/}
+\end{thebibliography}
+
+% ======================================================================== appendix
+\appendix
+\section{Watchdog rule grammar}
+
+\begin{Verbatim}[label={\small grammar}]
+rule      := word { " " word }
+word      := selector | condition | "for=" duration | "action=" action
+selector  := "name=" text | "user=" text
+condition := ("cpu" | "mem" | "threads") ">" number | "rss>" size
+duration  := number [ "ms" | "s" | "m" | "h" ]
+action    := "alert" | "renice:" -20..19 | "stop" | "kill"
+size      := number [ "K" | "M" | "G" | "T" ]
+\end{Verbatim}
+
+A rule needs at least one condition. All conditions and selectors must hold. Without \cmd{for=} a rule fires on the first matching sample; without \cmd{action=} it alerts.
+
+\section{Command reference}
+
+\begin{Verbatim}[label={\small lpm --help}]
+list   List processes (like ps, with live CPU%)
+info   Show one process in detail, grouped like its process control block
+kill   Send a signal (default TERM) with safeguards
+nice   Change a process's nice value (-20 most favoured, 19 least)
+run    Run a command with resource limits (cgroup v2 when available)
+watch  Watch processes and apply rules (alert, renice, stop, kill); log history
+top    Interactive live view (like top/htop) with safe kill and renice
+tree   Show the parent/child process tree
+\end{Verbatim}
+
+Shared filters: \cmd{--name}, \cmd{--exact}, \cmd{--user}, \cmd{--state}, \cmd{--ppid}, \cmd{--no-kernel}. Each command documents its options with \cmd{lpm <command> --help}.
+
+\section{Benchmark environment}
+
+\VerbatimInput[label={\small docs/bench/environment.txt}]{bench/environment.txt}
+
+\end{document}

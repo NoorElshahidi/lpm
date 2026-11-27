@@ -1,4 +1,4 @@
-$ lpm kill 15
-lpm: 15 (sh) is a zombie. Zombie: the process has exited and only its process-table entry is left. Signals do nothing. Its parent, PID 9 (sleep), must call wait() to reap it. If the parent never does, ending the parent makes init adopt and reap it.
+$ lpm kill 16
+lpm: 16 (sh) is a zombie. Zombie: the process has exited and only its process-table entry is left. Signals do nothing. Its parent, PID 9 (sleep), must call wait() to reap it. If the parent never does, ending the parent makes init adopt and reap it.
 lpm: no process left to signal
 (exit 1)

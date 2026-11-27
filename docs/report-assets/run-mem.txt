@@ -3,5 +3,5 @@ lpm: running in cgroup /sys/fs/cgroup/lpm/run-47-0
 lpm: memory limited by cgroup memory.max = 64M
 Killed
 lpm: killed by the kernel OOM killer: the memory.max limit was reached
-lpm: cpu used 0.14s, peak memory 64M
+lpm: cpu used 0.16s, peak memory 64M
 (exit 137)

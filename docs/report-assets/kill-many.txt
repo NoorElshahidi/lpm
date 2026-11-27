@@ -1,7 +1,7 @@
 $ lpm kill --name 600 --dry-run
 would send SIGTERM to 8 (sleep)
 would send SIGTERM to 9 (sleep)
-would send SIGTERM to 12 (sleep)
+would send SIGTERM to 13 (sleep)
 would send SIGTERM to 14 (sleep)
 $ lpm kill --name 600
 lpm: 4 processes matched; pass --yes to signal them all, or --dry-run to see them
