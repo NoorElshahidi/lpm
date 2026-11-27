@@ -353,7 +353,8 @@ fn run_sets_open_file_limit_and_nice() {
 #[test]
 fn run_cpu_time_limit_stops_a_busy_loop() {
     let start = std::time::Instant::now();
-    let out = lpm(&["run", "--cpu-time", "1", "--", "sh", "-c", "while :; do :; done"]);
+    // ulimit -c 0: SIGXCPU dumps core by default; don't leave one in the repo.
+    let out = lpm(&["run", "--cpu-time", "1", "--", "sh", "-c", "ulimit -c 0; while :; do :; done"]);
     assert!(start.elapsed() < Duration::from_secs(10), "limit enforced");
     assert_eq!(out.status.code(), Some(128 + libc::SIGXCPU), "{}", stderr(&out));
     assert!(stderr(&out).contains("SIGXCPU"), "{}", stderr(&out));

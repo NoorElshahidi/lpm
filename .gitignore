@@ -10,3 +10,5 @@ skills/
 .agents/
 docs/superpowers/
 .DS_Store
+# Core dumps from processes killed in tests
+core
