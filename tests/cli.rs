@@ -131,3 +131,142 @@ fn whole_tree_starts_at_init() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).starts_with("1 "), "{}", stdout(&out));
 }
+
+#[test]
+fn info_shows_pcb_sections_for_a_child() {
+    let child = Spawned::sh("exec sleep 31.340");
+    let out = lpm(&["info", &child.pid().to_string()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    for heading in ["Identity", "CPU scheduling", "Memory", "Accounting", "I/O status"] {
+        assert!(text.contains(heading), "missing {heading}:\n{text}");
+    }
+    assert!(text.contains("sleep 31.340"), "{text}");
+}
+
+#[test]
+fn info_on_a_zombie_points_at_the_parent() {
+    let mut child = Command::new("true").spawn().unwrap();
+    sleep(Duration::from_millis(200));
+    let out = lpm(&["info", &child.id().to_string()]);
+    let text = stdout(&out);
+    assert!(text.contains("wait()"), "{text}");
+    assert!(text.contains(&std::process::id().to_string()), "names the parent:\n{text}");
+    child.wait().unwrap();
+}
+
+#[test]
+fn info_json_and_missing_pid() {
+    let child = Spawned::sh("exec sleep 31.341");
+    let out = lpm(&["info", &child.pid().to_string(), "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(value["process"]["pid"], child.pid());
+
+    let out = lpm(&["info", "999999999"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("999999999"));
+}
+
+fn alive(child: &mut Spawned) -> bool {
+    child.0.try_wait().unwrap().is_none()
+}
+
+#[test]
+fn kill_by_pid_sends_term() {
+    let mut child = Spawned::sh("exec sleep 31.350");
+    let out = lpm(&["kill", &child.pid().to_string()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("SIGTERM"), "{}", stdout(&out));
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn kill_refuses_init_with_a_reason() {
+    let out = lpm(&["kill", "1"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("init"), "{}", stderr(&out));
+}
+
+#[test]
+fn kill_many_without_yes_refuses_when_not_interactive() {
+    let mut a = Spawned::sh("exec sleep 31.351");
+    let mut b = Spawned::sh("exec sleep 31.351");
+    let out = lpm(&["kill", "--name", "31.351"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--yes"), "{}", stderr(&out));
+    assert!(alive(&mut a) && alive(&mut b), "nothing was signalled");
+}
+
+#[test]
+fn kill_dry_run_lists_targets_and_sends_nothing() {
+    let mut a = Spawned::sh("exec sleep 31.352");
+    let mut b = Spawned::sh("exec sleep 31.352");
+    let out = lpm(&["kill", "--name", "31.352", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(&a.pid().to_string()) && text.contains(&b.pid().to_string()), "{text}");
+    assert!(text.contains("would"), "{text}");
+    sleep(Duration::from_millis(100));
+    assert!(alive(&mut a) && alive(&mut b));
+}
+
+#[test]
+fn kill_many_with_yes_signals_all_matches() {
+    let mut a = Spawned::sh("exec sleep 31.353");
+    let mut b = Spawned::sh("exec sleep 31.353");
+    let out = lpm(&["kill", "--name", "31.353", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    a.0.wait().unwrap();
+    b.0.wait().unwrap();
+}
+
+#[test]
+fn kill_with_grace_escalates_on_a_stubborn_process() {
+    let mut child = Spawned::sh("trap '' TERM; while :; do sleep 0.05; done");
+    let out = lpm(&["kill", &child.pid().to_string(), "--grace", "0.3"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("SIGKILL"), "{}", stdout(&out));
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
+
+#[test]
+fn kill_tree_takes_the_whole_subtree() {
+    // A parent with two children that would otherwise survive it as orphans.
+    let mut parent = Spawned::sh("sleep 31.354 & sleep 31.354 & wait");
+    let rows = json_rows(&lpm(&["list", "--name", "31.354", "--json"]));
+    assert_eq!(rows.len(), 3, "parent shell and two sleeps: {rows:?}");
+    let out = lpm(&["kill", &parent.pid().to_string(), "--tree", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    parent.0.wait().unwrap();
+    sleep(Duration::from_millis(300));
+    let rows = json_rows(&lpm(&["list", "--name", "31.354", "--json"]));
+    assert!(rows.iter().all(|r| r["state"] == "Zombie"), "children gone too: {rows:?}");
+}
+
+#[test]
+fn kill_on_a_zombie_explains_instead_of_signalling() {
+    let mut child = Command::new("true").spawn().unwrap();
+    sleep(Duration::from_millis(200));
+    let out = lpm(&["kill", &child.id().to_string()]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("zombie"), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&std::process::id().to_string()), "names parent: {}", stderr(&out));
+    child.wait().unwrap();
+}
+
+#[test]
+fn stop_and_continue_through_the_cli() {
+    let mut child = Spawned::sh("exec sleep 31.355");
+    let pid = child.pid().to_string();
+    assert!(lpm(&["kill", &pid, "--signal", "STOP"]).status.success());
+    sleep(Duration::from_millis(100));
+    let rows = json_rows(&lpm(&["list", "--name", "31.355", "--json"]));
+    assert_eq!(rows[0]["state"], "Stopped");
+    assert!(lpm(&["kill", &pid, "-s", "CONT"]).status.success());
+    sleep(Duration::from_millis(100));
+    let rows = json_rows(&lpm(&["list", "--name", "31.355", "--json"]));
+    assert_eq!(rows[0]["state"], "Sleeping");
+    assert!(alive(&mut child));
+}

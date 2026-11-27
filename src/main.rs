@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
+use lpm::control::{Guard, Outcome, Plan, Signal, Target};
 use lpm::output;
 use lpm::procfs::ProcFs;
 use lpm::sample::{Row, Sampler};
@@ -36,6 +37,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Send a signal (default TERM) with safeguards.
+    Kill(KillArgs),
     /// Show the parent/child process tree.
     Tree {
         /// Only the subtree under this PID.
@@ -57,7 +60,7 @@ struct FilterArgs {
     #[arg(short, long)]
     user: Option<String>,
     /// Only these states, e.g. `Z` or `RD` (R S D T t Z X I).
-    #[arg(short, long, value_parser = parse_states)]
+    #[arg(long, value_parser = parse_states)]
     state: Option<States>,
     /// Only children of this PID.
     #[arg(long)]
@@ -102,6 +105,32 @@ struct ListArgs {
     sample_ms: u64,
 }
 
+#[derive(Args)]
+struct KillArgs {
+    /// PIDs to signal. Can be combined with --name.
+    pids: Vec<i32>,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Signal name or number: TERM, KILL, HUP, INT, QUIT, USR1, USR2, STOP, CONT.
+    #[arg(short, long, default_value = "TERM")]
+    signal: Signal,
+    /// Send TERM, wait this many seconds, then KILL whatever is left.
+    #[arg(short, long, value_name = "SECONDS")]
+    grace: Option<f64>,
+    /// Also signal every descendant (cascading termination).
+    #[arg(long)]
+    tree: bool,
+    /// Show what would be signalled and stop.
+    #[arg(long)]
+    dry_run: bool,
+    /// Don't ask before signalling more than one process.
+    #[arg(short, long)]
+    yes: bool,
+    /// Allow signalling processes that started LPM, such as your shell.
+    #[arg(long)]
+    force: bool,
+}
+
 /// State letters from `--state`, e.g. `ZD`.
 #[derive(Clone)]
 struct States(Vec<char>);
@@ -132,6 +161,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::List(args) => list(args),
         Command::Tree { pid } => tree(pid),
         Command::Info { pid, json } => info(pid, json),
+        Command::Kill(args) => kill(args),
     }
 }
 
@@ -184,4 +214,125 @@ fn info(pid: i32, json: bool) -> Result<ExitCode> {
         print!("{}", lpm::info::render(&details));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn kill(args: KillArgs) -> Result<ExitCode> {
+    let procfs = ProcFs::system();
+    let snapshot = procfs.snapshot().context("reading /proc")?;
+    let by_pid: std::collections::HashMap<i32, &lpm::procfs::Process> =
+        snapshot.processes.iter().map(|p| (p.pid, p)).collect();
+
+    let mut chosen: Vec<i32> = Vec::new();
+    for &pid in &args.pids {
+        if !by_pid.contains_key(&pid) {
+            anyhow::bail!("no process with PID {pid}");
+        }
+        chosen.push(pid);
+    }
+    if args.filter.name.is_some() || args.filter.user.is_some() || args.filter.state.is_some() {
+        let rows = args.filter.to_filter().apply(lpm::sample::rows(
+            &snapshot,
+            &snapshot,
+            &lpm::users::Users::system(),
+        ));
+        chosen.extend(rows.iter().map(|r| r.process.pid));
+    }
+    if chosen.is_empty() {
+        anyhow::bail!("nothing matched; give PIDs or --name/--user/--state");
+    }
+    if args.tree {
+        let tree = Tree::build(snapshot.processes.iter().map(|p| (p.pid, p.ppid)));
+        // Parents before children, so the freeze below goes top-down.
+        chosen =
+            chosen.into_iter().flat_map(|pid| std::iter::once(pid).chain(tree.descendants(pid))).collect();
+    }
+
+    let guard = Guard::current(&procfs, args.force).context("reading /proc")?;
+    let plan =
+        Plan::new(chosen.iter().filter_map(|pid| by_pid.get(pid).map(|p| (*p).clone())).collect(), &guard);
+    let mut failed = !plan.refused.is_empty() || !plan.zombies.is_empty();
+    for (p, refusal) in &plan.refused {
+        eprintln!("lpm: not signalling {} ({}): {refusal}", p.pid, p.comm);
+    }
+    for z in &plan.zombies {
+        let tips = lpm::info::advice(z, by_pid.get(&z.ppid).copied());
+        eprintln!("lpm: {} ({}) is a zombie. {}", z.pid, z.comm, tips.join(" "));
+    }
+    if plan.act.is_empty() {
+        anyhow::bail!("no process left to signal");
+    }
+
+    let signal = if args.grace.is_some() { Signal::Term } else { args.signal };
+    if args.dry_run {
+        for t in &plan.act {
+            println!("would send {signal} to {} ({})", t.pid, t.comm);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if plan.act.len() > 1 && !args.yes && !confirm(&plan.act, signal)? {
+        anyhow::bail!("not confirmed; nothing was signalled");
+    }
+
+    // Cascading termination: freeze the subtree first so no parent can
+    // respawn children while we work through it, then signal, then thaw.
+    let freeze = args.tree && plan.act.len() > 1;
+    if freeze {
+        for t in &plan.act {
+            let _ = t.send(&procfs, Signal::Stop);
+        }
+    }
+    let mut pending = Vec::new();
+    for t in &plan.act {
+        match t.send(&procfs, signal) {
+            Ok(()) => {
+                println!("{} ({}): sent {signal}", t.pid, t.comm);
+                pending.push(t);
+            }
+            Err(e) => {
+                eprintln!("lpm: {} ({}): {e}", t.pid, t.comm);
+                failed = true;
+            }
+        }
+    }
+    if freeze {
+        for t in &plan.act {
+            let _ = t.send(&procfs, Signal::Cont);
+        }
+    }
+    if let Some(grace) = args.grace {
+        let grace = Duration::from_secs_f64(grace.max(0.0));
+        for t in pending {
+            // TERM already went out above; terminate() resends it (harmless)
+            // and escalates to KILL if the process is still there.
+            match t.terminate(&procfs, grace) {
+                Ok(Outcome::Killed) => println!("{} ({}): ignored SIGTERM, sent SIGKILL", t.pid, t.comm),
+                Ok(_) => println!("{} ({}): exited", t.pid, t.comm),
+                Err(e) => {
+                    eprintln!("lpm: {} ({}): {e}", t.pid, t.comm);
+                    failed = true;
+                }
+            }
+        }
+    }
+    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// Asks on the terminal. Without a terminal (scripts, pipes) the answer is
+/// no: bulk actions in scripts must say `--yes` explicitly.
+fn confirm(targets: &[Target], signal: Signal) -> Result<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "{} processes matched; pass --yes to signal them all, or --dry-run to see them",
+            targets.len()
+        );
+    }
+    for t in targets {
+        eprintln!("  {} ({})", t.pid, t.comm);
+    }
+    eprint!("Send {signal} to these {} processes? [y/N] ", targets.len());
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }

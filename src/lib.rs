@@ -4,6 +4,7 @@
 //! hand-built data. Anything that touches the system lives in `procfs`
 //! (reading) or `control` / `limits` (acting).
 
+pub mod control;
 pub mod info;
 pub mod output;
 pub mod procfs;

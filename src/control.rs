@@ -1,3 +1,270 @@
+//! Acting on processes: signals and priority, with safeguards.
+//!
+//! Two things go wrong with `kill` in practice: hitting something critical
+//! (PID 1, your own shell) and hitting the wrong process because the PID was
+//! recycled after you looked. `Guard` handles the first. `Target` remembers
+//! the process start time and re-checks it before every syscall, which
+//! handles the second for everything except a microsecond-wide window.
+//! ponytail: pidfd_send_signal would close that window; add it if LPM ever
+//! signals at high rates.
+
+use std::fmt;
+use std::io;
+use std::str::FromStr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::procfs::{Pid, ProcFs, Process, State};
+use crate::tree::Tree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Hup,
+    Int,
+    Quit,
+    Kill,
+    Usr1,
+    Usr2,
+    Term,
+    Cont,
+    Stop,
+}
+
+impl Signal {
+    const ALL: [(Signal, &'static str, libc::c_int); 9] = [
+        (Signal::Hup, "HUP", libc::SIGHUP),
+        (Signal::Int, "INT", libc::SIGINT),
+        (Signal::Quit, "QUIT", libc::SIGQUIT),
+        (Signal::Kill, "KILL", libc::SIGKILL),
+        (Signal::Usr1, "USR1", libc::SIGUSR1),
+        (Signal::Usr2, "USR2", libc::SIGUSR2),
+        (Signal::Term, "TERM", libc::SIGTERM),
+        (Signal::Cont, "CONT", libc::SIGCONT),
+        (Signal::Stop, "STOP", libc::SIGSTOP),
+    ];
+
+    pub fn number(self) -> libc::c_int {
+        Self::ALL.iter().find(|(s, ..)| *s == self).map_or(libc::SIGTERM, |(_, _, n)| *n)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(s, ..)| *s == self).map_or("TERM", |(_, name, _)| name)
+    }
+}
+
+impl fmt::Display for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SIG{}", self.name())
+    }
+}
+
+impl FromStr for Signal {
+    type Err = String;
+
+    /// Accepts `TERM`, `SIGTERM`, `term` or the number `15`.
+    fn from_str(s: &str) -> Result<Signal, String> {
+        let upper = s.to_ascii_uppercase();
+        let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+        let number: Option<libc::c_int> = s.parse().ok();
+        Self::ALL
+            .iter()
+            .find(|(_, n, num)| *n == name || Some(*num) == number)
+            .map(|(sig, ..)| *sig)
+            .ok_or_else(|| format!("unsupported signal {s:?} (HUP INT QUIT KILL USR1 USR2 TERM CONT STOP)"))
+    }
+}
+
+/// Why LPM refused to touch a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Init,
+    Itself,
+    Ancestor,
+    KernelThread,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Refusal::Init => "PID 0/1 is init; signalling it can take the whole system down",
+            Refusal::Itself => "that is LPM itself",
+            Refusal::Ancestor => {
+                "that process started LPM (probably your shell); pass --force if you mean it"
+            }
+            Refusal::KernelThread => "kernel threads can't be managed from user space",
+        })
+    }
+}
+
+/// The processes LPM must not act on without care.
+#[derive(Debug, Clone)]
+pub struct Guard {
+    pub self_pid: Pid,
+    pub ancestors: Vec<Pid>,
+    /// Allows ancestors. Init, self and kernel threads stay refused.
+    pub force: bool,
+}
+
+impl Guard {
+    pub fn current(procfs: &ProcFs, force: bool) -> io::Result<Guard> {
+        let snapshot = procfs.snapshot()?;
+        let tree = Tree::build(snapshot.processes.iter().map(|p| (p.pid, p.ppid)));
+        let self_pid = std::process::id() as Pid;
+        Ok(Guard { self_pid, ancestors: tree.ancestors(self_pid), force })
+    }
+
+    pub fn check(&self, process: &Process) -> Result<(), Refusal> {
+        if process.pid <= 1 {
+            Err(Refusal::Init)
+        } else if process.pid == self.self_pid {
+            Err(Refusal::Itself)
+        } else if process.kernel_thread {
+            Err(Refusal::KernelThread)
+        } else if !self.force && self.ancestors.contains(&process.pid) {
+            Err(Refusal::Ancestor)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// What a bulk action will do, decided before anything is sent so it can
+/// be shown to the user (dry run, confirmation) first.
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub act: Vec<Target>,
+    pub refused: Vec<(Process, Refusal)>,
+    /// Already dead; signalling does nothing, the parent has to reap them.
+    pub zombies: Vec<Process>,
+}
+
+impl Plan {
+    pub fn new(candidates: Vec<Process>, guard: &Guard) -> Plan {
+        let mut plan = Plan::default();
+        let mut seen = std::collections::HashSet::new();
+        for process in candidates {
+            if !seen.insert(process.pid) {
+                continue;
+            }
+            match guard.check(&process) {
+                Err(refusal) => plan.refused.push((process, refusal)),
+                Ok(()) if process.state == State::Zombie => plan.zombies.push(process),
+                Ok(()) => plan.act.push(Target::of(&process)),
+            }
+        }
+        plan
+    }
+}
+
+/// How `terminate` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Exited within the grace period after SIGTERM.
+    Terminated,
+    /// Ignored SIGTERM and was sent SIGKILL.
+    Killed,
+    /// Had already exited before we signalled it.
+    AlreadyGone,
+}
+
+/// A process identified by PID *and* start time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub pid: Pid,
+    pub start_time: u64,
+    pub comm: String,
+}
+
+impl Target {
+    pub fn of(process: &Process) -> Target {
+        Target { pid: process.pid, start_time: process.start_time, comm: process.comm.clone() }
+    }
+
+    pub fn lookup(procfs: &ProcFs, pid: Pid) -> io::Result<Target> {
+        procfs.process(pid)?.map(|p| Target::of(&p)).ok_or_else(|| gone(pid))
+    }
+
+    /// Sends `signal` if this is still the same process.
+    pub fn send(&self, procfs: &ProcFs, signal: Signal) -> io::Result<()> {
+        self.verify(procfs)?;
+        // SAFETY: kill(2) takes plain integers and has no memory effects.
+        let rc = unsafe { libc::kill(self.pid, signal.number()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                Err(gone(self.pid))
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    /// SIGTERM, wait up to `grace`, then SIGKILL if it's still there.
+    pub fn terminate(&self, procfs: &ProcFs, grace: Duration) -> io::Result<Outcome> {
+        match self.send(procfs, Signal::Term) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyGone),
+            Err(e) => return Err(e),
+        }
+        if self.wait_exit(procfs, grace)? {
+            return Ok(Outcome::Terminated);
+        }
+        match self.send(procfs, Signal::Kill) {
+            Ok(()) => {}
+            // It exited in the gap between our last check and the KILL.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Terminated),
+            Err(e) => return Err(e),
+        }
+        self.wait_exit(procfs, Duration::from_secs(2))?;
+        Ok(Outcome::Killed)
+    }
+
+    /// Sets the nice value (-20 is most favoured, 19 least).
+    pub fn renice(&self, procfs: &ProcFs, nice: i32) -> io::Result<()> {
+        if !(-20..=19).contains(&nice) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nice must be between -20 and 19"));
+        }
+        self.verify(procfs)?;
+        // SAFETY: setpriority(2) takes plain integers. The `which` argument's
+        // C type differs between libc targets, hence the cast.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS as _, self.pid as libc::id_t, nice) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// True once the process is gone or a zombie (dead, just not reaped).
+    fn wait_exit(&self, procfs: &ProcFs, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match procfs.process(self.pid)? {
+                None => return Ok(true),
+                Some(p) if p.start_time != self.start_time || p.state == State::Zombie => return Ok(true),
+                Some(_) if Instant::now() >= deadline => return Ok(false),
+                Some(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    fn verify(&self, procfs: &ProcFs) -> io::Result<()> {
+        match procfs.process(self.pid)? {
+            None => Err(gone(self.pid)),
+            Some(p) if p.start_time != self.start_time => Err(io::Error::other(format!(
+                "PID {} was reused by another process ({}); not signalling it",
+                self.pid, p.comm
+            ))),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+fn gone(pid: Pid) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("process {pid} no longer exists"))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +426,28 @@ mod tests {
         assert!(target.renice(&procfs, -21).is_err());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn plan_sorts_targets_into_act_refuse_and_zombie() {
+        let guard = Guard { self_pid: 500, ancestors: vec![400], force: false };
+        let mut zombie = fake(60, false);
+        zombie.state = State::Zombie;
+        let plan = Plan::new(
+            vec![fake(1, false), fake(50, false), zombie, fake(400, false), fake(51, true)],
+            &guard,
+        );
+        assert_eq!(plan.act.iter().map(|t| t.pid).collect::<Vec<_>>(), vec![50]);
+        assert_eq!(plan.zombies.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![60]);
+        let refused: Vec<(Pid, Refusal)> = plan.refused.iter().map(|(p, r)| (p.pid, *r)).collect();
+        assert_eq!(refused, vec![(1, Refusal::Init), (400, Refusal::Ancestor), (51, Refusal::KernelThread)]);
+    }
+
+    #[test]
+    fn plan_drops_duplicate_pids() {
+        let guard = Guard { self_pid: 500, ancestors: vec![], force: false };
+        let plan = Plan::new(vec![fake(50, false), fake(50, false)], &guard);
+        assert_eq!(plan.act.len(), 1);
     }
 
     fn wait_for_state(procfs: &ProcFs, pid: Pid, ok: impl Fn(State) -> bool) -> bool {
