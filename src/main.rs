@@ -39,6 +39,12 @@ enum Command {
     },
     /// Send a signal (default TERM) with safeguards.
     Kill(KillArgs),
+    /// Change a process's nice value (-20 most favoured, 19 least).
+    Nice {
+        pid: i32,
+        #[arg(allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-20..=19))]
+        value: i32,
+    },
     /// Show the parent/child process tree.
     Tree {
         /// Only the subtree under this PID.
@@ -162,6 +168,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Tree { pid } => tree(pid),
         Command::Info { pid, json } => info(pid, json),
         Command::Kill(args) => kill(args),
+        Command::Nice { pid, value } => nice(pid, value),
     }
 }
 
@@ -335,4 +342,31 @@ fn confirm(targets: &[Target], signal: Signal) -> Result<bool> {
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+fn nice(pid: i32, value: i32) -> Result<ExitCode> {
+    let procfs = ProcFs::system();
+    let process = procfs
+        .process(pid)
+        .context("reading /proc")?
+        .with_context(|| format!("no process with PID {pid}"))?;
+    if let Err(refusal) = Guard::current(&procfs, true).context("reading /proc")?.check(&process) {
+        anyhow::bail!("not changing {pid} ({}): {refusal}", process.comm);
+    }
+    Target::of(&process).renice(&procfs, value).map_err(|e| explain_permission(e, "change its priority"))?;
+    println!("{pid} ({}): nice {} -> {value}", process.comm, process.nice);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Turns a bare EPERM into something a user can act on. The kernel is the
+/// one deciding (OSC 1.4.2); LPM never tries to get around it.
+fn explain_permission(err: std::io::Error, action: &str) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        anyhow::anyhow!(
+            "permission denied: you may {action} only for your own processes, and only root (with CAP_SYS_NICE) \
+             can lower a nice value or act on other users' processes"
+        )
+    } else {
+        err.into()
+    }
 }

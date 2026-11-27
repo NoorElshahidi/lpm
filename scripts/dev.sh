@@ -17,7 +17,8 @@ if [[ "${LPM_PRIVILEGED:-0}" == 1 ]]; then
 fi
 
 # --init gives the container a real PID 1 that reaps orphans, like init does on a host.
-exec docker run --rm -i --init ${extra[@]+"${extra[@]}"} \
+# SYS_NICE: root on a real host may lower nice values; Docker drops it by default.
+exec docker run --rm -i --init --cap-add SYS_NICE ${extra[@]+"${extra[@]}"} \
     -v "$repo":/work -w /work \
     -v lpm-cargo-registry:/usr/local/cargo/registry \
     -v lpm-target:/target -e CARGO_TARGET_DIR=/target \

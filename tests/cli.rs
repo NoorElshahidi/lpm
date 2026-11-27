@@ -270,3 +270,59 @@ fn stop_and_continue_through_the_cli() {
     assert_eq!(rows[0]["state"], "Sleeping");
     assert!(alive(&mut child));
 }
+
+/// Lowering a nice value needs CAP_SYS_NICE (bit 23), which root has on a
+/// host but a default Docker container does not.
+fn has_cap_sys_nice() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let caps = status.lines().find_map(|l| l.strip_prefix("CapEff:")).unwrap().trim();
+    u64::from_str_radix(caps, 16).unwrap() & (1 << 23) != 0
+}
+
+fn nice_of(pid: u32) -> i64 {
+    let rows = json_rows(&lpm(&["list", "--ppid", &std::process::id().to_string(), "--json"]));
+    rows.iter().find(|r| r["pid"] == pid).expect("child listed")["nice"].as_i64().unwrap()
+}
+
+#[test]
+fn nice_changes_the_priority_and_accepts_negative_numbers() {
+    let child = Spawned::sh("exec sleep 31.360");
+    let pid = child.pid().to_string();
+    let out = lpm(&["nice", &pid, "12"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("0 -> 12"), "{}", stdout(&out));
+    assert_eq!(nice_of(child.pid()), 12);
+
+    if has_cap_sys_nice() {
+        let out = lpm(&["nice", &pid, "-5"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(nice_of(child.pid()), -5);
+    }
+}
+
+#[test]
+fn nice_rejects_values_outside_the_range() {
+    let child = Spawned::sh("exec sleep 31.361");
+    let out = lpm(&["nice", &child.pid().to_string(), "25"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("-20") && stderr(&out).contains("19"), "{}", stderr(&out));
+}
+
+#[test]
+fn nice_without_permission_explains_why() {
+    use std::os::unix::process::CommandExt;
+    if unsafe { libc::geteuid() } != 0 {
+        return; // needs root to start lpm as another user
+    }
+    let child = Spawned::sh("exec sleep 31.362");
+    let out = Command::new(env!("CARGO_BIN_EXE_lpm"))
+        .args(["nice", &child.pid().to_string(), "5"])
+        .uid(65534)
+        .gid(65534)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("permission"), "{err}");
+    assert!(err.contains("root"), "says who may do it: {err}");
+}
