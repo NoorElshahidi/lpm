@@ -33,9 +33,10 @@ pub struct Details {
 /// Collects everything about `pid`. `Ok(None)` if it doesn't exist.
 pub fn gather(procfs: &ProcFs, pid: Pid) -> io::Result<Option<Details>> {
     let snapshot = procfs.snapshot()?;
-    let Some(process) = snapshot.processes.iter().find(|p| p.pid == pid).cloned() else {
+    let Some(mut process) = snapshot.processes.iter().find(|p| p.pid == pid).cloned() else {
         return Ok(None);
     };
+    process.switches = procfs.switches(pid)?;
     let name_of = |pid: Pid| snapshot.processes.iter().find(|p| p.pid == pid);
     let tree = Tree::build(snapshot.processes.iter().map(|p| (p.pid, p.ppid)));
     let ancestors = tree

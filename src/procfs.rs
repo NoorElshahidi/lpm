@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -368,14 +369,17 @@ impl ProcFs {
     /// normal: processes exit all the time while we are reading.
     pub fn process(&self, pid: Pid) -> io::Result<Option<Process>> {
         let dir = self.pid_dir(pid);
-        let stat = match vanished_is_none(fs::read_to_string(dir.join("stat")))? {
-            Some(text) => parse_stat(&text)?,
+        let stat = match vanished_is_none(read_proc_file(&dir.join("stat")))? {
+            Some(raw) => parse_stat(&String::from_utf8_lossy(&raw))?,
             None => return Ok(None),
         };
-        let Some(status) = vanished_is_none(fs::read_to_string(dir.join("status")))? else {
+        // The directory is owned by the process's effective UID (proc(5)),
+        // so one stat() replaces generating and parsing all of `status`.
+        // Caveat from proc(5): non-dumpable (e.g. setuid) processes show as root.
+        let Some(owner) = vanished_is_none(fs::metadata(&dir))? else {
             return Ok(None);
         };
-        let Some(cmdline) = vanished_is_none(fs::read(dir.join("cmdline")))? else {
+        let Some(cmdline) = vanished_is_none(read_proc_file(&dir.join("cmdline")))? else {
             return Ok(None);
         };
 
@@ -384,7 +388,7 @@ impl ProcFs {
             ppid: stat.ppid,
             comm: stat.comm,
             state: stat.state,
-            uid: parse_status_euid(&status).unwrap_or(u32::MAX),
+            uid: owner.uid(),
             priority: stat.priority,
             nice: stat.nice,
             threads: stat.threads,
@@ -396,8 +400,15 @@ impl ProcFs {
             cmdline: parse_cmdline(&cmdline),
             kernel_thread: stat.kernel_thread,
             policy: stat.policy,
-            switches: parse_status_switches(&status),
+            // Read on demand by `switches()`; too costly for every sample.
+            switches: None,
         }))
+    }
+
+    /// `(voluntary, involuntary)` context switches, from `status`.
+    pub fn switches(&self, pid: Pid) -> io::Result<Option<(u64, u64)>> {
+        Ok(vanished_is_none(fs::read_to_string(self.pid_dir(pid).join("status")))?
+            .and_then(|status| parse_status_switches(&status)))
     }
 
     pub fn cpu_totals(&self) -> io::Result<CpuTotals> {
@@ -421,13 +432,16 @@ impl ProcFs {
 }
 
 pub fn page_size() -> u64 {
-    // SAFETY: sysconf has no preconditions and only reads a system constant.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size > 0 {
-        size as u64
-    } else {
-        4096
-    }
+    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: sysconf has no preconditions and only reads a system constant.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 {
+            size as u64
+        } else {
+            4096
+        }
+    })
 }
 
 pub fn clock_ticks_per_second() -> u64 {
@@ -437,6 +451,35 @@ pub fn clock_ticks_per_second() -> u64 {
         ticks as u64
     } else {
         100
+    }
+}
+
+/// Reads a whole `/proc` file with plain open/read/close.
+///
+/// `fs::read` first calls `statx` to size its buffer, which is useless here
+/// (proc files report size 0) and doubles the system calls per file. This
+/// matters because a snapshot reads two files for every process.
+pub fn read_proc_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(data),
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                // /proc files are generated whole by the kernel (seq_file):
+                // a read that doesn't fill the buffer has reached the end.
+                // procps relies on the same thing. Skipping the extra
+                // read-to-EOF saves one system call per file.
+                if n < chunk.len() {
+                    return Ok(data);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -602,6 +645,19 @@ mod tests {
     }
 
     #[test]
+    fn proc_file_reader_handles_multiple_chunks_and_empty_files() {
+        let dir = std::env::temp_dir().join(format!("lpm-read-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(dir.join("big"), &big).unwrap();
+        fs::write(dir.join("empty"), b"").unwrap();
+        assert_eq!(read_proc_file(&dir.join("big")).unwrap(), big);
+        assert!(read_proc_file(&dir.join("empty")).unwrap().is_empty());
+        assert_eq!(read_proc_file(&dir.join("missing")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn meminfo_total_in_bytes() {
         let meminfo = "MemTotal:        2048 kB\nMemFree:  1 kB\n";
         assert_eq!(parse_mem_total(meminfo), Some(2048 * 1024));
@@ -667,7 +723,8 @@ mod tests {
         assert_eq!(worker.ppid, 1);
         assert_eq!(worker.comm, "worker");
         assert_eq!(worker.cmdline, vec!["worker", "--fast"]);
-        assert_eq!(worker.uid, 0);
+        // Owner of the fake directory, i.e. whoever runs the test.
+        assert_eq!(worker.uid, unsafe { libc::geteuid() });
         assert_eq!(worker.rss_bytes, 3 * page_size());
     }
 
@@ -679,7 +736,7 @@ mod tests {
         assert!(me.threads >= 1);
         assert!(me.rss_bytes > 0);
         assert_eq!(me.policy, Policy::Other);
-        assert!(me.switches.is_some(), "kernel reports context switches");
+        assert!(procfs.switches(me.pid).unwrap().is_some(), "kernel reports context switches");
         assert_eq!(me.uid, unsafe { libc::geteuid() });
         let snap = procfs.snapshot().unwrap();
         assert!(snap.processes.iter().any(|p| p.pid == me.ppid || me.ppid == 0));

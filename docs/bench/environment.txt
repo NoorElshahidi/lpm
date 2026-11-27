@@ -1,0 +1,6 @@
+arch: aarch64
+cpus: 6
+MemTotal:        8112036 kB
+kernel: 6.8.0-117-generic
+snapshot runs per point: 200; process runs per point: 30
+watch: 3 runs of 15s per interval, 250 extra sleeping processes

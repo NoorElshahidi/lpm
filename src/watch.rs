@@ -131,7 +131,11 @@ fn apply(procfs: &ProcFs, guard: &Guard, rows: &[Row], fire: &Fire, dry_run: boo
     result.unwrap_or_else(|e| format!("failed: {e}"))
 }
 
+/// One `write` per line: formatting straight into an unbuffered file
+/// would issue a system call for every fragment.
 fn write_line(log: &mut dyn Write, value: serde_json::Value) -> io::Result<()> {
-    writeln!(log, "{value}")?;
+    let mut line = value.to_string();
+    line.push('\n');
+    log.write_all(line.as_bytes())?;
     log.flush()
 }
