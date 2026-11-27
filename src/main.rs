@@ -131,7 +131,7 @@ struct KillArgs {
     #[arg(short, long, default_value = "TERM")]
     signal: Signal,
     /// Send TERM, wait this many seconds, then KILL whatever is left.
-    #[arg(short, long, value_name = "SECONDS", value_parser = parse_seconds)]
+    #[arg(short, long, value_name = "SECONDS", value_parser = parse_seconds, conflicts_with = "signal")]
     grace: Option<Duration>,
     /// Also signal every descendant (cascading termination).
     #[arg(long)]
@@ -321,7 +321,8 @@ fn kill(args: KillArgs) -> Result<ExitCode> {
         }
         chosen.push(pid);
     }
-    if args.filter.name.is_some() || args.filter.user.is_some() || args.filter.state.is_some() {
+    let f = &args.filter;
+    if f.name.is_some() || f.user.is_some() || f.state.is_some() || f.ppid.is_some() {
         let rows = args.filter.to_filter().apply(lpm::sample::rows(
             &snapshot,
             &snapshot,
@@ -330,8 +331,9 @@ fn kill(args: KillArgs) -> Result<ExitCode> {
         chosen.extend(rows.iter().map(|r| r.process.pid));
     }
     if chosen.is_empty() {
-        anyhow::bail!("nothing matched; give PIDs or --name/--user/--state");
+        anyhow::bail!("nothing matched; give PIDs or --name/--user/--state/--ppid");
     }
+    let roots = chosen.clone();
     if args.tree {
         let tree = Tree::build(snapshot.processes.iter().map(|p| (p.pid, p.ppid)));
         // Parents before children, so the freeze below goes top-down.
@@ -365,20 +367,54 @@ fn kill(args: KillArgs) -> Result<ExitCode> {
         anyhow::bail!("not confirmed; nothing was signalled");
     }
 
-    // Cascading termination: freeze the subtree first so no parent can
-    // respawn children while we work through it, then signal, then thaw.
-    let freeze = args.tree && plan.act.len() > 1;
-    if freeze {
-        for t in &plan.act {
-            let _ = t.send(&procfs, Signal::Stop);
+    // Cascading termination (OSC 3.3.2): freeze the subtree first so no
+    // parent can respawn children while we work through it, then signal,
+    // then thaw. Not when the signal is STOP or CONT itself: thawing would
+    // undo a STOP, and freezing before a CONT is pointless.
+    let mut act = plan.act;
+    let mut thaw = Vec::new();
+    if args.tree && !matches!(signal, Signal::Stop | Signal::Cont) {
+        let already_stopped =
+            |pid: i32| by_pid.get(&pid).is_some_and(|p| p.state == lpm::procfs::State::Stopped);
+        for t in &act {
+            if t.send(&procfs, Signal::Stop).is_ok() && !already_stopped(t.pid) {
+                thaw.push(t.clone());
+            }
+        }
+        // Children forked after our snapshot (for example while the prompt
+        // waited) escaped the list. Now that the tree is frozen it can't
+        // grow, so look again and freeze any newcomers.
+        for _ in 0..10 {
+            let now = procfs.snapshot().context("reading /proc")?;
+            let tree = Tree::build(now.processes.iter().map(|p| (p.pid, p.ppid)));
+            let known: std::collections::HashSet<i32> = act.iter().map(|t| t.pid).collect();
+            let fresh: Vec<_> = roots
+                .iter()
+                .flat_map(|&root| tree.descendants(root))
+                .filter(|pid| !known.contains(pid))
+                .filter_map(|pid| now.processes.iter().find(|p| p.pid == pid).cloned())
+                .collect();
+            if fresh.is_empty() {
+                break;
+            }
+            let more = Plan::new(fresh, &guard);
+            for (p, refusal) in &more.refused {
+                eprintln!("lpm: not signalling {} ({}): {refusal}", p.pid, p.comm);
+            }
+            for t in more.act {
+                if t.send(&procfs, Signal::Stop).is_ok() {
+                    thaw.push(t.clone());
+                }
+                act.push(t);
+            }
         }
     }
     let mut pending = Vec::new();
-    for t in &plan.act {
+    for t in &act {
         match t.send(&procfs, signal) {
             Ok(()) => {
                 println!("{} ({}): sent {signal}", t.pid, t.comm);
-                pending.push(t);
+                pending.push(t.clone());
             }
             Err(e) => {
                 eprintln!("lpm: {} ({}): {e}", t.pid, t.comm);
@@ -386,22 +422,22 @@ fn kill(args: KillArgs) -> Result<ExitCode> {
             }
         }
     }
-    if freeze {
-        for t in &plan.act {
-            let _ = t.send(&procfs, Signal::Cont);
-        }
+    for t in &thaw {
+        let _ = t.send(&procfs, Signal::Cont);
     }
     if let Some(grace) = args.grace {
-        for t in pending {
-            // TERM already went out above; terminate() resends it (harmless)
-            // and escalates to KILL if the process is still there.
-            match t.terminate(&procfs, grace) {
-                Ok(Outcome::Killed) => println!("{} ({}): ignored SIGTERM, sent SIGKILL", t.pid, t.comm),
-                Ok(_) => println!("{} ({}): exited", t.pid, t.comm),
-                Err(e) => {
-                    eprintln!("lpm: {} ({}): {e}", t.pid, t.comm);
-                    failed = true;
+        match lpm::control::kill_survivors(&procfs, &pending, grace) {
+            Ok(outcomes) => {
+                for (t, outcome) in pending.iter().zip(outcomes) {
+                    match outcome {
+                        Outcome::Killed => println!("{} ({}): ignored SIGTERM, sent SIGKILL", t.pid, t.comm),
+                        _ => println!("{} ({}): exited", t.pid, t.comm),
+                    }
                 }
+            }
+            Err(e) => {
+                eprintln!("lpm: {e}");
+                failed = true;
             }
         }
     }

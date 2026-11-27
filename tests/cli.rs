@@ -528,3 +528,34 @@ fn absurd_durations_are_rejected_not_panics() {
     let rows = json_rows(&lpm(&["list", "--name", "31.380", "--json"]));
     assert_eq!(rows.len(), 1);
 }
+
+#[test]
+fn kill_tree_with_stop_leaves_the_tree_stopped() {
+    let parent = Spawned::sh("sleep 31.381 & sleep 31.381 & wait");
+    let out = lpm(&["kill", &parent.pid().to_string(), "--tree", "-s", "STOP", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    sleep(Duration::from_millis(150));
+    let rows = json_rows(&lpm(&["list", "--name", "31.381", "--json"]));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r["state"] == "Stopped"), "{rows:?}");
+    // Resume so Drop can clean up normally.
+    let _ = lpm(&["kill", &parent.pid().to_string(), "--tree", "-s", "CONT", "--yes"]);
+}
+
+#[test]
+fn kill_by_parent_pid_selects_its_children() {
+    let parent = Spawned::sh("sleep 31.382 & sleep 31.382 & wait");
+    let out = lpm(&["kill", "--ppid", &parent.pid().to_string(), "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    sleep(Duration::from_millis(200));
+    let rows = json_rows(&lpm(&["list", "--name", "31.382", "--json"]));
+    let sleeping: Vec<_> = rows.iter().filter(|r| r["comm"] == "sleep" && r["state"] != "Zombie").collect();
+    assert!(sleeping.is_empty(), "children were signalled: {rows:?}");
+}
+
+#[test]
+fn grace_and_an_explicit_signal_conflict() {
+    let child = Spawned::sh("exec sleep 31.383");
+    let out = lpm(&["kill", &child.pid().to_string(), "-s", "KILL", "--grace", "2"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}

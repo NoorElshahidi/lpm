@@ -208,17 +208,7 @@ impl Target {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyGone),
             Err(e) => return Err(e),
         }
-        if self.wait_exit(procfs, grace)? {
-            return Ok(Outcome::Terminated);
-        }
-        match self.send(procfs, Signal::Kill) {
-            Ok(()) => {}
-            // It exited in the gap between our last check and the KILL.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Terminated),
-            Err(e) => return Err(e),
-        }
-        self.wait_exit(procfs, Duration::from_secs(2))?;
-        Ok(Outcome::Killed)
+        Ok(kill_survivors(procfs, std::slice::from_ref(self), grace)?[0])
     }
 
     /// Sets the nice value (-20 is most favoured, 19 least).
@@ -238,16 +228,11 @@ impl Target {
     }
 
     /// True once the process is gone or a zombie (dead, just not reaped).
-    fn wait_exit(&self, procfs: &ProcFs, timeout: Duration) -> io::Result<bool> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match procfs.process(self.pid)? {
-                None => return Ok(true),
-                Some(p) if p.start_time != self.start_time || p.state == State::Zombie => return Ok(true),
-                Some(_) if Instant::now() >= deadline => return Ok(false),
-                Some(_) => thread::sleep(Duration::from_millis(20)),
-            }
-        }
+    fn has_exited(&self, procfs: &ProcFs) -> io::Result<bool> {
+        Ok(match procfs.process(self.pid)? {
+            None => true,
+            Some(p) => p.start_time != self.start_time || p.state == State::Zombie,
+        })
     }
 
     fn verify(&self, procfs: &ProcFs) -> io::Result<()> {
@@ -260,6 +245,49 @@ impl Target {
             Some(_) => Ok(()),
         }
     }
+}
+
+/// After SIGTERM has been sent: waits up to `grace` for every target to
+/// exit, then sends SIGKILL to whatever is left. All targets share one
+/// deadline, so ten stubborn processes take `grace`, not ten times it.
+pub fn kill_survivors(procfs: &ProcFs, targets: &[Target], grace: Duration) -> io::Result<Vec<Outcome>> {
+    let mut outcomes = vec![Outcome::Terminated; targets.len()];
+    let mut alive: Vec<usize> = (0..targets.len()).collect();
+    let deadline = Instant::now() + grace;
+    loop {
+        let mut still = Vec::with_capacity(alive.len());
+        for i in alive {
+            if !targets[i].has_exited(procfs)? {
+                still.push(i);
+            }
+        }
+        alive = still;
+        if alive.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    for &i in &alive {
+        match targets[i].send(procfs, Signal::Kill) {
+            Ok(()) => outcomes[i] = Outcome::Killed,
+            // It exited between the last check and the KILL.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // SIGKILL can't be caught, but delivery isn't instant; give it a moment.
+    let settle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < settle {
+        let mut done = true;
+        for &i in &alive {
+            done &= targets[i].has_exited(procfs)?;
+        }
+        if done {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(outcomes)
 }
 
 fn gone(pid: Pid) -> io::Error {
@@ -448,6 +476,41 @@ mod tests {
         let guard = Guard { self_pid: 500, ancestors: vec![], force: false };
         let plan = Plan::new(vec![fake(50, false), fake(50, false)], &guard);
         assert_eq!(plan.act.len(), 1);
+    }
+
+    #[test]
+    fn kill_survivors_shares_one_deadline() {
+        let procfs = ProcFs::system();
+        let mut a = spawn("trap '' TERM; while :; do sleep 0.05; done");
+        let mut b = spawn("trap '' TERM; while :; do sleep 0.05; done");
+        let targets = vec![target_of(&a), target_of(&b)];
+        for t in &targets {
+            t.send(&procfs, Signal::Term).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let outcomes = kill_survivors(&procfs, &targets, Duration::from_millis(400)).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcomes, vec![Outcome::Killed, Outcome::Killed]);
+        assert!(elapsed >= Duration::from_millis(400), "waited the grace period: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "one shared deadline, not one per process: {elapsed:?}"
+        );
+        a.wait().unwrap();
+        b.wait().unwrap();
+    }
+
+    #[test]
+    fn kill_survivors_reports_processes_that_exit_in_time() {
+        let procfs = ProcFs::system();
+        let mut child = spawn("sleep 30");
+        let target = target_of(&child);
+        target.send(&procfs, Signal::Term).unwrap();
+        assert_eq!(
+            kill_survivors(&procfs, &[target], Duration::from_secs(3)).unwrap(),
+            vec![Outcome::Terminated]
+        );
+        child.wait().unwrap();
     }
 
     fn wait_for_state(procfs: &ProcFs, pid: Pid, ok: impl Fn(State) -> bool) -> bool {
