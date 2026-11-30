@@ -14,6 +14,7 @@ docs/superpowers/
 core
 # Video script and production files (not part of the submission)
 /video/
+/video-handoff/
 
 # Voice recordings
 *.m4a
