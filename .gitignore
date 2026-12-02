@@ -15,6 +15,7 @@ core
 # Video script and production files (not part of the submission)
 /video/
 /video-handoff/
+/video-v2*
 
 # Voice recordings
 *.m4a
