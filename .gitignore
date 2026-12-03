@@ -19,3 +19,5 @@ core
 
 # Voice recordings
 *.m4a
+/final-handoff/
+/final-handoff.zip
