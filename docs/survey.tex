@@ -166,7 +166,7 @@ For each tool we give its purpose, typical workflows, strengths and limitations.
 
 \subsection{Command-line tools}
 
-\paragraph{ps.} \emph{Purpose:} a one-shot snapshot of processes. \emph{Workflows:} \cmd{ps aux | grep nginx}; \cmd{ps -ef --forest} for a tree; \cmd{ps -eo pid,rss,cmd --sort=-rss | head} in scripts. \emph{Strengths:} present on every system; custom columns make it the backbone of shell scripts. \emph{Limitations:} two option syntaxes (BSD \cmd{aux} and System~V \cmd{-ef}); \%CPU is a lifetime average; \cmd{ps | grep x} matches the \cmd{grep} itself. Several articles note it ``isn't a task manager''~\cite{lau,upit}.
+\paragraph{ps.} \emph{Purpose:} a one-shot snapshot of processes. \emph{Workflows:} \cmd{ps aux | grep nginx}; \cmd{ps -ef -{}-forest} for a tree; \cmd{ps -eo pid,rss,cmd -{}-sort=-rss | head} in scripts. \emph{Strengths:} present on every system; custom columns make it the backbone of shell scripts. \emph{Limitations:} two option syntaxes (BSD \cmd{aux} and System~V \cmd{-ef}); \%CPU is a lifetime average; \cmd{ps | grep x} matches the \cmd{grep} itself. Several articles note it ``isn't a task manager''~\cite{lau,upit}.
 
 \paragraph{top.} \emph{Purpose:} a live view sorted by CPU. \emph{Workflows:} ``why is the machine slow'': watch, press \cmd{k} to kill, \cmd{r} to renice, \cmd{M} to sort by memory, \cmd{V} for a forest view; \cmd{top -b -n 1} in logs. \emph{Strengths:} installed by default almost everywhere~\cite{lhint,idroot}. \emph{Limitations:} single-letter commands must be memorised; you type the PID by hand to act on it, which Dunebook lists as its main drawback~\cite{dune}.
 
@@ -184,7 +184,7 @@ For each tool we give its purpose, typical workflows, strengths and limitations.
 
 \paragraph{lsof and vmstat.} \cmd{lsof} lists the files a process has open, which answers ``who holds this file''. \cmd{vmstat} reports system-wide memory, swap and run-queue counts and helps spot overload early~\cite{ionos}. Both are diagnostic, not management, tools.
 
-\paragraph{systemctl, systemd-run, systemd-cgls, systemd-cgtop.} \emph{Purpose:} manage services and their control groups. \emph{Workflows:} \cmd{systemctl restart nginx}; \cmd{systemd-cgls} to see which service owns a process; \cmd{systemd-run --scope -p MemoryMax=500M ./job} to run a one-off command with a cap. \emph{Strengths:} real containment through cgroups, restart policies, a stop timeout that escalates to \cmd{SIGKILL}, journald logs. \emph{Limitations:} only on systemd distributions; unit files are heavy for ad-hoc work; long property names.
+\paragraph{systemctl, systemd-run, systemd-cgls, systemd-cgtop.} \emph{Purpose:} manage services and their control groups. \emph{Workflows:} \cmd{systemctl restart nginx}; \cmd{systemd-cgls} to see which service owns a process; \cmd{systemd-run -{}-scope -p MemoryMax=500M ./job} to run a one-off command with a cap. \emph{Strengths:} real containment through cgroups, restart policies, a stop timeout that escalates to \cmd{SIGKILL}, journald logs. \emph{Limitations:} only on systemd distributions; unit files are heavy for ad-hoc work; long property names.
 
 \subsection{Terminal (TUI) tools}
 
